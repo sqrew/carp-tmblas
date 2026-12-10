@@ -1,0 +1,246 @@
+;; =============================================================================
+;; carp-tmblas / test/tmblas_test.carp
+;; `--log-memory` + RX 580 WGSL Verification Suite for Unified `TMBLAS`:
+;;   1. 3-Tier Cross-Octave `M2M` Up-Scale Homogenization & `M2L` Down-Scale
+;;      Gauge-Invariant Gravity/Tidal Cascade (`100 m -> 1 m -> 10^-3 m`)
+;;   2. Co-Moving Tumbling Host Boulder Tilting Nested Micro-Dungeon Gravity!
+;;   3. `10^-200 m` Ultra-Deep Scale Window Culling & GPU `f32` Instance Packing
+;;   4. Cross-Octave Multiscale `TLAS -> PyramidBlas64` Raycasting
+;;   5. Live Radeon RX 580 `TmblasWGSL` Unified Compute Pipeline Compilation
+;; =============================================================================
+
+(load "Test.carp")
+(use Test)
+(load "WGPU.carp")
+(load "../carp-tmblas.carp")
+
+(use Double)
+(use Vector3)
+(use Quaternion)
+
+(defn near= [a b eps]
+  (< (Double.abs (- a b)) eps))
+
+(defn rel-err [a b]
+  (/ (Double.abs (- a b)) (max 0.000000000001 (Double.abs b))))
+
+(defn main []
+  (let [state (Test.State.init 0 0)]
+    (do
+      (let [rpool   (RingPool.new 64 256)
+            b-macro (PyramidBlas64.new &rpool 16 1)
+            b-micro (PyramidBlas64.new &rpool 16 1)
+            b-deep  (PyramidBlas64.new &rpool 16 1)
+            world   (TmblasWorld.new 424242l 1.0 1.0 0.4)
+            zpos    (InfinitePos.zero)
+            q0      (Quaternion.identity)
+            s-mac   (InfiniteScale.from-meters 100.0)
+            s-mid   (InfiniteScale.from-meters 1.0)
+            s-mic   (InfiniteScale.from-meters 0.001)
+            s-200   (InfiniteScale.from-pow10 1.0 -200l)]
+        (do
+          ;; Populate BLAS bricks:
+          ;;   - `b-macro`: hollow boulder frame (solid wall at `bz = 3`, open front `bz = 0..2` so ray sees inside!)
+          ;;   - `b-micro`: glowing `4x4x4` `FOLD_BIT` crystal core at center `(bx=2, by=2, bz=2)` (`payload = 77`)
+          ;;   - `b-deep` : `10^-200 m` sub-Planck artifact (`payload = 99`)
+          (for [by 0 4]
+            (for [bx 0 4]
+              (PyramidBlas64.set-folded-brick! &b-macro &rpool bx by 3 (Uint32.from-long 11l))))
+          (PyramidBlas64.set-folded-brick! &b-micro &rpool 2 2 2 (Uint32.from-long 77l))
+          (PyramidBlas64.set-folded-brick! &b-deep  &rpool 1 1 1 (Uint32.from-long 99l))
+
+          ;; Create 4 pockets:
+          ;;   p0: Macro Cavern (`scale = 100 m`)
+          ;;   p1: Mid Cavern   (`scale = 1 m`, nested in `p0`)
+          ;;   p2: Micro-Pore   (`scale = 10^-3 m`, nested inside host boulder `inst_boulder` in `p1`!)
+          ;;   p3: Deep Rift    (`scale = 10^-200 m`, ultra-deep pocket)
+          (let [p0    (TmblasWorld.create-pocket! &world -1 -1 &zpos &s-mac &q0)
+                p1    (TmblasWorld.create-pocket! &world p0 -1 &zpos &s-mid &q0)
+                ibld  (TmblasWorld.add-pyramid-instance!
+                        &world p1 &(Vector3.init 0.0 0.0 0.0) &q0 1.0 0 &b-macro
+                        10.0 0.0 0.0 false TLAS_LAYER_MATTER 100)
+                p2    (TmblasWorld.create-pocket! &world p1 ibld &zpos &s-mic &q0)
+                imic  (TmblasWorld.add-pyramid-instance!
+                        &world p2 &(Vector3.init 0.0 0.0 0.0) &q0 1.0 1 &b-micro
+                        5.0 2.0 8.0 false TLAS_LAYER_MATTER 200)
+                p-200 (InfinitePos.from-scaled-vec3 &(Vector3.init 4.0 0.0 0.0) &s-200)
+                p3    (TmblasWorld.create-pocket! &world -1 -1 &p-200 &s-200 &q0)
+                ideep (TmblasWorld.add-pyramid-instance!
+                        &world p3 &(Vector3.init 0.0 0.0 0.0) &q0 1.0 2 &b-deep
+                        1.0 0.0 0.0 false TLAS_LAYER_MATTER 300)]
+            (do
+              (ignore imic)
+              (ignore ideep)
+              ;; Place a massive Black-Hole Singularity (`M = 1.0e12`) in Macro Cavern `p0` at `+10.0` (`+1,000 m` X)!
+              (TmblasWorld.add-field-source! &world p0
+                &(MlasMoment.point-source &(Vector3.init 10.0 0.0 0.0) 0.2 1000000000000.0 0.0 500000.0 0.0 55))
+
+              ;; 1. Run Bidirectional `M2M` + `M2L` Multiscale Field Propagation!
+              (TmblasWorld.propagate-fields! &world)
+
+              ;; Check Up-Scale `M2M`:
+              ;;   - `b-micro` has `1` folded brick = `64` voxels * `(mass=5, chg=2)` = `(320, +128)`
+              ;;   - `b-macro` has `16` folded bricks = `1024` voxels * `mass=10` = `10240`
+              ;;   - `p1` root mass = `10240 + 320 = 10560`, charge = `+128`
+              ;;   - `p0` root charge = `+128` (bubbled 2 scale tiers up from `10^-3 m` -> `100 m`!)
+              (let [rm1 (TmblasPocket.root-moment (Array.unsafe-nth (TmblasWorld.pockets &world) p1))
+                    rm0 (TmblasPocket.root-moment (Array.unsafe-nth (TmblasWorld.pockets &world) p0))]
+                (do
+                  (set! state (Test.assert-true &state (near= (MlasMoment.mass rm1) 10560.0 0.001)
+                                "Up-scale M2M: Micro-Pore mass (320) bubbles into Boulder Pocket mass (10560)"))
+                  (set! state (Test.assert-true &state (near= (MlasMoment.charge rm0) 128.0 0.001)
+                                "Up-scale M2M: Micro-Pore +128 charge bubbles 2 tiers up to 100m Macro Pocket"))))
+
+              ;; Check Down-Scale `M2L` Gauge Invariance inside `10^-3 m` Micro-Pore `p2`:
+              ;;   Macro Black Hole `M = 10^12` sits at `1,000 m` = `1,000,000` micro-units (`10^6` mm) along `+X`!
+              ;;   In micro-units (`1/r_mic^2`), exact gravitational pull is `+G * 10^12 / (10^6)^2 = +1.0` along `+X`!
+              (let [amb2  (TmblasPocket.ambient-field (Array.unsafe-nth (TmblasWorld.pockets &world) p2))
+                    g-amb (MlasLocalTaylor.grav amb2)]
+                (do
+                  (set! state (Test.assert-true &state (< (rel-err @(Vector3.x g-amb) 1.0) 0.002)
+                                "Down-scale M2L: 100m Macro Black Hole produces exact gauge-invariant +1.0 X pull in 1mm Micro-Pore"))
+                  (set! state (Test.assert-true &state (< (Double.abs @(Vector3.y g-amb)) 0.002)
+                                "Down-scale M2L: Zero spurious transverse or self-singularity force"))))
+
+              ;; 2. Tumble Host Boulder `ibld` in `p1` by `+50 m` X (`950 m` from Black Hole) and `+90 deg` Z roll!
+              ;;    Inside the tumbled micro-dungeon `p2`, world `+X` now points along local `-Y`!
+              (let [rot90z (Quaternion.from-axis-angle (Vector3.init 0.0 0.0 1.0) (* 0.5 Double.pi))]
+                (do
+                  (TmblasWorld.move-host-instance! &world p1 ibld &(Vector3.init 50.0 0.0 0.0) &rot90z)
+                  (TmblasWorld.propagate-fields! &world)
+                  ;; Verify zero `t=0` ghost at origin `(0,0,0)` & exact self-exclusion (`skip-owner = ibld`)!
+                  (let [f-self (TmblasWorld.eval-total-field-excluding &world p1 &(Vector3.init 50.0 0.0 0.0) ibld)
+                        f-all  (TmblasWorld.eval-total-field &world p1 &(Vector3.init 25.0 0.0 0.0))]
+                    (do
+                      ;; With `ibld` moved to `x = +50m`, at `x = +25m` its `10,240`-mass wall pulls `+X` (no `-X` ghost at `x = 0`!)
+                      (set! state (Test.assert-true &state (> @(Vector3.x (MlasFieldEval.grav &f-all)) 0.0)
+                                    "Dynamic MLAS: moving host boulder updates multipoles cleanly with zero t=0 ghost"))
+                      ;; Equivalence Principle: set `ibld`'s orbital acceleration in `p1` to `f-self.grav`!
+                      (TmblasWorld.set-host-acceleration! &world p1 ibld (MlasFieldEval.grav &f-self))
+                      (let [g-ff0 (TmblasWorld.eval-freefall-grav &world p2 &(Vector3.init 0.0 0.0 0.0) imic)
+                            ;; Displace `+100` micro-units (`0.1m`) along `-Y` (towards Macro Black Hole in rotated `p2`!)
+                            g-ffr (TmblasWorld.eval-freefall-grav &world p2 &(Vector3.init 0.0 -100.0 0.0) imic)]
+                        (do
+                          (set! state (Test.assert-true &state (< (Vector3.mag &g-ff0) 0.005)
+                                        "Equivalence Principle: free-fall cancels external Black Hole g_0 at Micro-Pore origin"))
+                          (set! state (Test.assert-true &state (< @(Vector3.y &g-ffr) -0.0000001)
+                                        "Equivalence Principle: M2L Roche tidal gradient (-Y stretch) survives in free-fall!"))))))
+                  (let [p2-ref (Array.unsafe-nth (TmblasWorld.pockets &world) p2)
+                        rel-mv (InfinitePos.rebase-delta (TmblasPocket.anchor p2-ref) &zpos &s-mid)
+                        g-rot  (MlasLocalTaylor.grav (TmblasPocket.ambient-field p2-ref))
+                        g-exp  (/ 1000000000000.0 (* 950000.0 950000.0))] ;; `10^12 / 950,000^2 = 1.108033`
+                    (do
+                      (set! state (Test.assert-true &state (near= @(Vector3.x &rel-mv) 50.0 0.000001)
+                                    "Co-moving shift-frame: Tumbling host boulder transports nested 1mm Micro-Pore +50m"))
+                      (set! state (Test.assert-true &state (< (rel-err @(Vector3.y g-rot) (- 0.0 g-exp)) 0.01)
+                                    "Tumbling boulder rotates Macro Black Hole gravity to -Y inside Micro-Pore!"))))))
+
+              ;; 3. Infinite-Zoom Window Culling (`1 m` vs `10^-200 m`!) & GPU `CWBVH8` + `HashDag64` Packing
+              (let [dpool    (HashDagPool64.new)
+                    menger   (HashDag64.make-cyclic-menger! &dpool 7 (Uint32.from-long 5l))
+                    idag     (TmblasWorld.add-hashdag-instance!
+                               &world p1 &(Vector3.init -12.0 0.0 0.0) &q0 8.0 &menger TLAS_LAYER_MATTER 404)
+                    vis-mid  (TmblasWorld.active-pockets-in-window &world &s-mid -12.0 12.0)
+                    vis-deep (TmblasWorld.active-pockets-in-window &world &s-200 -12.0 12.0)
+                    gpu-deep (the (Array Float) [])
+                    n-deep   (TmblasWorld.pack-camera-tlas-gpu! &world &zpos &s-200 -12.0 12.0 TLAS_LAYER_ALL &gpu-deep)
+                    gpu-mid  (the (Array Float) [])
+                    bvh8     (Cwbvh8.new)
+                    bvh-w    (the (Array Uint32) [])
+                    bvh-p    (the (Array Uint32) [])
+                    n-mid    (TmblasWorld.pack-camera-cwbvh8-gpu!
+                               &world &zpos &s-mid -12.0 12.0 TLAS_LAYER_ALL
+                               &gpu-mid &bvh8 &bvh-w &bvh-p)]
+                (do
+                  (ignore idag)
+                  (set! state (Test.assert-equal &state 3 (Array.length &vis-mid)
+                                "At 1m scale, window activates p0/p1/p2 (3 pockets) and culls 10^-200m rift"))
+                  (set! state (Test.assert-equal &state 1 (Array.length &vis-deep)
+                                "At 10^-200m scale, window activates ONLY p3 and culls macro universe"))
+                  (set! state (Test.assert-equal &state 1 n-deep
+                                "pack-camera-tlas-gpu! packs 10^-200m instance cleanly"))
+                  (set! state (Test.assert-true &state (near= (Double.from-float @(Array.unsafe-nth &gpu-deep 0)) 4.0 0.0001)
+                                "10^-200m instance rebased to crisp +4.0f GPU f32 offset!"))
+                  (set! state (Test.assert-equal &state 3 n-mid
+                                "pack-camera-cwbvh8-gpu! packs boulder + micro crystal + cyclic Menger HashDag64"))
+                  (set! state (Test.assert-true &state (> @(Cwbvh8.node-count &bvh8) 0)
+                                "pack-camera-cwbvh8-gpu! builds non-empty 80-byte CWBVH8 over multiscale pockets"))))
+
+              ;; 4. Cross-Octave Multiscale Raycast (`1m` ray enters open face of `b-macro` and hits `1mm` `b-micro` crystal!)
+              (let [blas-arr [b-macro b-micro b-deep]
+                    p2-anc   @(TmblasPocket.anchor (Array.unsafe-nth (TmblasWorld.pockets &world) p2))
+                    ;; Shoot ray into the +90deg-Z rotated quadrant (`world X = -1.5mm, Y = +1.5mm` -> `local (+1.5mm, +1.5mm)`)!
+                    ray-orig (InfinitePos.add-scaled &p2-anc &(Vector3.init -0.0015 0.0015 -0.5) &s-mid)
+                    mhit     (TmblasWorld.raycast-pyramids
+                               &world &blas-arr &rpool
+                               &ray-orig &(Vector3.init 0.0 0.0 1.0) &s-mid 20.0
+                               -12.0 12.0 TLAS_LAYER_MATTER)]
+                (do
+                  (set! state (Test.assert-true &state @(TmblasMultiscaleHit.hit &mhit)
+                                "Multiscale raycast crosses from 1m pocket into 1mm nested Micro-Pore"))
+                  (set! state (Test.assert-equal &state p2 @(TmblasMultiscaleHit.pocket-id &mhit)
+                                "Multiscale raycast hits finer 1mm Micro-Pore crystal BEFORE 1m boulder back-wall"))
+                  (set! state (Test.assert-equal &state 77 (cslab-u2i @(TmblasMultiscaleHit.payload &mhit))
+                                "Multiscale raycast returns exact Micro-Pore crystal payload 77"))
+                  (for [bi 0 (Array.length &blas-arr)]
+                    (PyramidBlas64.clear! (Array.unsafe-nth &blas-arr bi) &rpool))))
+
+              ;; 5. Live Radeon RX 580 Compilation of Unified `TmblasWGSL` (`CWBVH8` + `HashDag64` + `MLAS` + `Shepard`)!
+              (let [wgsl (String.concat &[
+                           (TmblasWGSL.unified-multiscale-wgsl 6 8 "mlas_nodes")
+                           (TmblasWGSL.cwbvh8-and-hashdag-wgsl "cwbvh_nodes" "cwbvh_prims" "dag_nodes" "dag_children")
+                           @"@group(0) @binding(0) var<uniform> win: CcoordsScaleWindow;\n"
+                           @"@group(0) @binding(1) var<uniform> amb: MlasLocalTaylorGPU;\n"
+                           @"@group(0) @binding(2) var<storage, read> insts: array<TlasInstanceGPU>;\n"
+                           @"@group(0) @binding(3) var<storage, read> mlas_nodes: array<MlasNodeGPU>;\n"
+                           @"@group(0) @binding(4) var<storage, read> cwbvh_nodes: array<Cwbvh8NodeGPU>;\n"
+                           @"@group(0) @binding(5) var<storage, read> cwbvh_prims: array<u32>;\n"
+                           @"@group(0) @binding(6) var<storage, read> dag_nodes: array<vec4<u32>>;\n"
+                           @"@group(0) @binding(7) var<storage, read> dag_children: array<u32>;\n"
+                           @"@group(0) @binding(8) var<storage, read_write> out_v: array<vec4<f32>, 64>;\n"
+                           @"@compute @workgroup_size(64)\n"
+                           @"fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {\n"
+                           @"    let ro    = vec3<f32>(f32(gid.x) * 0.1, 0.0, -5.0);\n"
+                           @"    let rd    = vec3<f32>(0.0, 0.0, 1.0);\n"
+                           @"    let inv_d = ctlas_cwbvh8_inv_dir(rd);\n"
+                           @"    var st_id: array<u32, 24>;\n"
+                           @"    var st_t:  array<f32, 24>;\n"
+                           @"    var sp: u32 = 0u;\n"
+                           @"    var lid: u32 = 0u;\n"
+                           @"    var ltn: f32 = 0.0;\n"
+                           @"    ctlas_cwbvh8_init_stack(&st_id, &st_t, &sp, 1u);\n"
+                           @"    let hit_bvh = ctlas_cwbvh8_next_leaf(1u, ro, inv_d, 100.0, &st_id, &st_t, &sp, &lid, &ltn);\n"
+                           @"    let p_loc = ctlas_world_to_local(insts[lid], ro);\n"
+                           @"    let bid   = bitcast<u32>(insts[lid].meta_ext.y);\n"
+                           @"    var cone_t: f32 = 0.0;\n"
+                           @"    if (hit_bvh && ctmblas_is_hashdag_id(bid)) {\n"
+                           @"        let ch = cblas_raycast_hashdag_cone(ctmblas_hashdag_root(bid), ctmblas_hashdag_depth(bid), vec3<f32>(0.5, 0.5, -0.5), rd, 4.0, 0.002, 64u);\n"
+                           @"        cone_t = ch.t;\n"
+                           @"    }\n"
+                           @"    let frac  = ccoords_eval_infinite_fractal(win, ro);\n"
+                           @"    let fld   = ctmblas_eval_total_field(p_loc, amb, 16u, 0.25, 1.0, 1.0, 0.001);\n"
+                           @"    out_v[gid.x] = vec4<f32>(fld.grav_phi.xyz, frac.x + cone_t);\n"
+                           @"}\n"
+                         ])]
+                (match (WGPU.create-context)
+                  (Result.Error e)
+                    (do (println* "WGPU context error: " &e)
+                        (set! state (Test.assert-true &state false "RX 580 WGPU context created")))
+                  (Result.Success ctx)
+                    (match (WGPU.create-pipeline ctx &wgsl "cs_main")
+                      (Result.Error pe)
+                        (do (WGPU.free-context ctx)
+                            (println* "WGSL compile error: " &pe)
+                            (set! state (Test.assert-true &state false "TmblasWGSL compiled on RX 580")))
+                      (Result.Success pipe)
+                        (do
+                          (WGPU.free-pipeline pipe)
+                          (WGPU.free-context ctx)
+                          (set! state (Test.assert-true &state true
+                                        "TmblasWGSL unified multiscale shader compiled on Radeon RX 580"))))))
+
+              (set! state (Test.assert-equal &state 0 (RingPool.live-count &rpool)
+                            "All RingPool bricks freed cleanly after TMBLAS test"))))))
+
+      (Test.print-test-results &state)
+      (if (> @(Test.State.failed &state) 0) 1 0))))

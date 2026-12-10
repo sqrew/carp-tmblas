@@ -1,0 +1,501 @@
+;; =============================================================================
+;; carp-tmblas / tmblas_hierarchy.carp
+;; Cross-Octave `M2M` Homogenization, `M2L` Ambient Field Cascade, Dynamic
+;; Ghost-Free Moving Instance Multipoles, Equivalence-Principle Free-Fall,
+;; Co-Moving Nested Pocket `shift-frame`, & Multiscale Raycast
+;; =============================================================================
+
+(def CTMBLAS_CHILD_OWNER_BASE 1000000)
+(def CTMBLAS_HASHDAG_TAG      1073741824) ;; `0x40000000` (`(max_depth << 24) | root_id`, finite normal IEEE-754 f32!)
+
+(defmodule TmblasWorld
+  (defn encode-hashdag-blas-id [dag]
+    (+ CTMBLAS_HASHDAG_TAG
+       (+ (* @(HashDag64.max-depth dag) 16777216)
+          @(HashDag64.root-id dag))))
+
+  (defn hashdag-blas-id? [blas-id]
+    (>= blas-id CTMBLAS_HASHDAG_TAG))
+  (defn new [world-seed g-const ke-const bh-theta]
+    (TmblasWorld.init
+      []
+      world-seed
+      g-const
+      ke-const
+      (if (> bh-theta 0.05) bh-theta 0.45)
+      0.001))
+
+  (defn pocket-count [world]
+    (Array.length (TmblasWorld.pockets world)))
+
+  ;; Map a local coordinate `local-pt` inside `pocket` to its exact `InfinitePos` world coordinate!
+  (defn pocket-local->world-pos [pocket local-pt]
+    (let [w-dir (Quaternion.rotate (TmblasPocket.rot pocket) local-pt)]
+      (InfinitePos.add-scaled (TmblasPocket.anchor pocket) &w-dir (TmblasPocket.scale pocket))))
+
+  ;; Map an `InfinitePos` world coordinate `wpos` into `pocket`'s local `O(1)` coordinate frame!
+  (defn world-pos->pocket-local [pocket wpos]
+    (let [rel-w (InfinitePos.rebase-delta wpos (TmblasPocket.anchor pocket) (TmblasPocket.scale pocket))]
+      (Quaternion.rotate (TmblasPocket.inv-rot pocket) &rel-w)))
+
+  ;; Create a new scale-band pocket (optionally nested inside `parent-pocket` & riding on `host-inst-id`!)
+  (defn create-pocket! [world parent-pocket host-inst-id anchor scale rot]
+    (let [pid  (Array.length (TmblasWorld.pockets world))
+          qn   (Quaternion.normalize rot)
+          qi   (Quaternion.conjugate &qn)
+          pock (TmblasPocket.init
+                 pid
+                 true
+                 parent-pocket
+                 host-inst-id
+                 @anchor
+                 @scale
+                 qn
+                 qi
+                 (TlasIndex.new 0.05)
+                 []
+                 []
+                 []
+                 (MlasTree.new)
+                 (MlasMoment.zero)
+                 (MlasLocalTaylor.zero)
+                 (Vector3.init 0.0 0.0 0.0)
+                 [])]
+      (do
+        (Array.push-back! (TmblasWorld.pockets world) pock)
+        (when (and (>= parent-pocket 0) (< parent-pocket pid))
+          (let [par (Array.unsafe-nth (TmblasWorld.pockets world) parent-pocket)]
+            (Array.push-back! (TmblasPocket.children par) pid)))
+        pid)))
+
+  (defn- extract-unit-moments [blas vm vq vl solid-only? inst-id]
+    (let [umoms (the (Array MlasMoment) [])
+          z3    (Vector3.init 0.0 0.0 0.0)
+          q0    (Quaternion.identity)]
+      (do
+        (when (> (+ (Double.abs vm) (+ (Double.abs vq) (Double.abs vl))) 0.0)
+          (ignore (MlasReducer.append-pyramid-moments!
+                    blas &z3 &q0 1.0 vm vq vl solid-only? inst-id &umoms)))
+        umoms)))
+
+  ;; Rebuild `pocket.local-sources` from `explicit-sources` + live `(pos, rot, vsize)`-transformed `inst-sources`!
+  ;; Eliminates 100% of `t = 0` spawn-point multipole ghosts when instances move, rotate, or despawn!
+  (defn- sync-pocket-local-sources! [pock]
+    (let [out  @(TmblasPocket.explicit-sources pock)
+          isrc (TmblasPocket.inst-sources pock)
+          ents (TlasIndex.entries (TmblasPocket.tlas pock))
+          ne   (Array.length ents)]
+      (do
+        (for [i 0 (Array.length isrc)]
+          (let [src (Array.unsafe-nth isrc i)
+                iid @(TmblasInstSource.inst-id src)]
+            (when (and (>= iid 0) (< iid ne))
+              (let [ent (Array.unsafe-nth ents iid)]
+                (when @(TlasEntry.active ent)
+                  (let [epos  (TlasEntry.pos ent)
+                        erot  (TlasEntry.rot ent)
+                        evs   @(TlasEntry.voxel-size ent)
+                        umoms (TmblasInstSource.unit-moments src)
+                        nu    (Array.length umoms)]
+                    (for [u 0 nu]
+                      (let [um   (Array.unsafe-nth umoms u)
+                            uctr (MlasMoment.center um)
+                            sctr (Vector3.mul &uctr evs)
+                            wctr (Vector3.add epos &(Quaternion.rotate erot &sctr))
+                            wmom (MlasMoment.rescale-to-parent um &wctr erot evs iid)]
+                        (Array.push-back! &out wmom)))))))))
+        (TmblasPocket.set-local-sources! pock out))))
+
+  ;; Register a `PyramidBlas64` instance inside `pocket-id` (inserts into local `TLAS` AND caches
+  ;; unit-frame `FOLD_BIT`/unfolded brick multipoles for dynamic `O(1)` pose tracking!)
+  (defn add-pyramid-instance! [world pocket-id local-pos local-rot local-vsize blas-id blas
+                               voxel-mass voxel-charge voxel-lum solid-only? layer-mask entity-id]
+    (let [pock    (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
+          gdim    @(PyramidBlas64.dim blas)
+          inst-id (TlasIndex.add! (TmblasPocket.tlas pock)
+                                  local-pos local-rot local-vsize gdim blas-id layer-mask entity-id)
+          umoms   (extract-unit-moments blas voxel-mass voxel-charge voxel-lum solid-only? inst-id)]
+      (do
+        (when (> (Array.length &umoms) 0)
+          (Array.push-back! (TmblasPocket.inst-sources pock)
+            (TmblasInstSource.init inst-id blas-id voxel-mass voxel-charge voxel-lum solid-only? umoms)))
+        (sync-pocket-local-sources! pock)
+        inst-id)))
+
+  ;; Refresh cached unit-frame brick multipoles for all instances of `blas-id` after live sculpting or fracture!
+  (defn refresh-blas-moments! [world blas-id blas]
+    (let [np (Array.length (TmblasWorld.pockets world))]
+      (for [p 0 np]
+        (let [pock (Array.unsafe-nth (TmblasWorld.pockets world) p)
+              isrc (TmblasPocket.inst-sources pock)
+              hit? false]
+          (do
+            (for [i 0 (Array.length isrc)]
+              (let [src (Array.unsafe-nth isrc i)]
+                (when (= @(TmblasInstSource.blas-id src) blas-id)
+                  (let [um (extract-unit-moments
+                             blas
+                             @(TmblasInstSource.voxel-mass src)
+                             @(TmblasInstSource.voxel-charge src)
+                             @(TmblasInstSource.voxel-lum src)
+                             @(TmblasInstSource.solid-only src)
+                             @(TmblasInstSource.inst-id src))]
+                    (do
+                      (TmblasInstSource.set-unit-moments! src um)
+                      (set! hit? true))))))
+            (when hit?
+              (sync-pocket-local-sources! pock)))))))
+
+  ;; Register an explicit `MlasMoment` source (star, spell singularity, charge dipole, Biot-Savart vortex) in `pocket-id`
+  (defn add-field-source! [world pocket-id moment]
+    (let [pock (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)]
+      (do
+        (Array.push-back! (TmblasPocket.explicit-sources pock) @moment)
+        (sync-pocket-local-sources! pock))))
+
+  ;; Recursively shift & rotate a nested pocket (and any sub-pockets inside it!) when its macro host moves!
+  (defn- cascade-host-shift! [world child-pid old-host-wpos new-host-wpos delta-wrot]
+    (let [cp        (Array.unsafe-nth (TmblasWorld.pockets world) child-pid)
+          old-anc   @(TmblasPocket.anchor cp)
+          rel-old   (InfinitePos.rebase-delta &old-anc old-host-wpos (TmblasPocket.scale cp))
+          rel-rot   (Quaternion.rotate delta-wrot &rel-old)
+          new-anc   (InfinitePos.add-scaled new-host-wpos &rel-rot (TmblasPocket.scale cp))
+          new-crot  (Quaternion.mul delta-wrot (TmblasPocket.rot cp))
+          new-cirot (Quaternion.conjugate &new-crot)
+          sub-kids  @(TmblasPocket.children cp)]
+      (do
+        (TmblasPocket.set-anchor!  cp new-anc)
+        (TmblasPocket.set-rot!     cp new-crot)
+        (TmblasPocket.set-inv-rot! cp new-cirot)
+        (for [k 0 (Array.length &sub-kids)]
+          (let [gk @(Array.unsafe-nth &sub-kids k)]
+            (cascade-host-shift! world gk &old-anc (TmblasPocket.anchor cp) delta-wrot))))))
+
+  ;; Move & rotate `inst-id` inside `pocket-id`, automatically co-moving & rotating any micro-pockets
+  ;; riding inside that host across arbitrary `10^+/-1,000,000` scale tiers!
+  (defn move-host-instance! [world pocket-id inst-id new-local-pos new-local-rot]
+    (let [pock     (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
+          ent-old  @(Array.unsafe-nth (TlasIndex.entries (TmblasPocket.tlas pock)) inst-id)
+          vs-old   @(TlasEntry.voxel-size &ent-old)
+          p-rot    @(TmblasPocket.rot pock)
+          old-wpos (pocket-local->world-pos pock (TlasEntry.pos &ent-old))
+          old-wrot (Quaternion.mul &p-rot (TlasEntry.rot &ent-old))
+          qn-loc   (Quaternion.normalize new-local-rot)
+          new-wpos (pocket-local->world-pos pock new-local-pos)
+          new-wrot (Quaternion.mul &p-rot &qn-loc)
+          old-winv (Quaternion.conjugate &old-wrot)
+          d-wrot   (Quaternion.mul &new-wrot &old-winv)
+          kids     @(TmblasPocket.children pock)]
+      (do
+        (TlasIndex.update-pose! (TmblasPocket.tlas pock) inst-id new-local-pos &qn-loc vs-old)
+        (for [i 0 (Array.length &kids)]
+          (let [cid @(Array.unsafe-nth &kids i)
+                cp  (Array.unsafe-nth (TmblasWorld.pockets world) cid)]
+            (when (and @(TmblasPocket.active cp) (= @(TmblasPocket.host-inst-id cp) inst-id))
+              (cascade-host-shift! world cid &old-wpos &new-wpos &d-wrot)))))))
+
+  ;; Cascade co-moving host orbital acceleration `accel-in-parent` down into nested child & grandchild pockets
+  ;; in `(s^2 * R^T)` pocket-local gauge units (Einstein's Equivalence Principle free-fall cancellation!)
+  (defn- cascade-host-accel! [world parent-pid child-pid accel-in-parent]
+    (let [par     (Array.unsafe-nth (TmblasWorld.pockets world) parent-pid)
+          par-scl @(TmblasPocket.scale par)
+          par-ir  @(TmblasPocket.inv-rot par)
+          cp      (Array.unsafe-nth (TmblasWorld.pockets world) child-pid)
+          s-rat   (InfiniteScale.ratio-f64 (TmblasPocket.scale cp) &par-scl)
+          s2      (* s-rat s-rat)
+          rel-rot (Quaternion.mul &par-ir (TmblasPocket.rot cp))
+          irot    (Quaternion.conjugate &rel-rot)
+          c-acc   (Vector3.mul &(Quaternion.rotate &irot accel-in-parent) s2)
+          gkids   @(TmblasPocket.children cp)]
+      (do
+        (TmblasPocket.set-host-accel! cp (Vector3.copy &c-acc))
+        (for [k 0 (Array.length &gkids)]
+          (let [gk @(Array.unsafe-nth &gkids k)]
+            (cascade-host-accel! world child-pid gk &c-acc))))))
+
+  (defn set-host-acceleration! [world pocket-id host-inst-id accel-in-pocket]
+    (let [pock (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
+          kids @(TmblasPocket.children pock)]
+      (for [i 0 (Array.length &kids)]
+        (let [cid @(Array.unsafe-nth &kids i)
+              cp  (Array.unsafe-nth (TmblasWorld.pockets world) cid)]
+          (when (and @(TmblasPocket.active cp) (= @(TmblasPocket.host-inst-id cp) host-inst-id))
+            (cascade-host-accel! world pocket-id cid accel-in-pocket))))))
+
+  ;; Sort active pocket indices ascending by `InfiniteScale` (`finest micro -> coarsest cosmic`)
+  (defn- sorted-pockets-finest-first [world]
+    (let [np    (Array.length (TmblasWorld.pockets world))
+          order (the (Array Int) [])]
+      (do
+        (for [i 0 np]
+          (when @(TmblasPocket.active (Array.unsafe-nth (TmblasWorld.pockets world) i))
+            (Array.push-back! &order i)))
+        (let [m (Array.length &order)]
+          (for [a 0 m]
+            (for [b (+ a 1) m]
+              (let [ia @(Array.unsafe-nth &order a)
+                    ib @(Array.unsafe-nth &order b)
+                    sa (TmblasPocket.scale (Array.unsafe-nth (TmblasWorld.pockets world) ia))
+                    sb (TmblasPocket.scale (Array.unsafe-nth (TmblasWorld.pockets world) ib))]
+                (when (> (InfiniteScale.octave-diff sa sb) 0.0)
+                  (do
+                    (Array.aset! &order a ib)
+                    (Array.aset! &order b ia)))))))
+        order)))
+
+  ;; Full Bidirectional Multiscale Field Renormalization Pass!
+  ;;   0. Refreshes every pocket's `local-sources` from current `TlasEntry` poses (`0` moving ghosts!).
+  ;;   1. Bottom-Up (`M2M` Finest -> Coarsest): Homogenizes local sources + rescaled child-pocket roots.
+  ;;   2. Top-Down (`M2L` Coarsest -> Finest): Cascades `MlasLocalTaylor` (`g, E, B, u, I_rad, 3x3 H_tidal`).
+  (defn propagate-fields! [world]
+    (let [order (sorted-pockets-finest-first world)
+          m     (Array.length &order)
+          th    @(TmblasWorld.bh-theta world)
+          gc    @(TmblasWorld.g-const world)
+          kec   @(TmblasWorld.ke-const world)
+          eps   @(TmblasWorld.eps-soft world)]
+      (do
+        (for [idx 0 m]
+          (let [pid @(Array.unsafe-nth &order idx)]
+            (sync-pocket-local-sources! (Array.unsafe-nth (TmblasWorld.pockets world) pid))))
+
+        ;; Pass 1: Bottom-Up `M2M` (Finest -> Coarsest)
+        (for [idx 0 m]
+          (let [pid     @(Array.unsafe-nth &order idx)
+                kids    @(TmblasPocket.children (Array.unsafe-nth (TmblasWorld.pockets world) pid))
+                p-anc   @(TmblasPocket.anchor   (Array.unsafe-nth (TmblasWorld.pockets world) pid))
+                p-scl   @(TmblasPocket.scale    (Array.unsafe-nth (TmblasWorld.pockets world) pid))
+                p-irot  @(TmblasPocket.inv-rot  (Array.unsafe-nth (TmblasWorld.pockets world) pid))
+                all-src @(TmblasPocket.local-sources (Array.unsafe-nth (TmblasWorld.pockets world) pid))]
+            (do
+              (for [k 0 (Array.length &kids)]
+                (let [cid @(Array.unsafe-nth &kids k)
+                      cp  (Array.unsafe-nth (TmblasWorld.pockets world) cid)]
+                  (when @(TmblasPocket.active cp)
+                    (let [rel-w   (InfinitePos.rebase-delta (TmblasPocket.anchor cp) &p-anc &p-scl)
+                          pos-in  (Quaternion.rotate &p-irot &rel-w)
+                          s-ratio (InfiniteScale.ratio-f64 (TmblasPocket.scale cp) &p-scl)
+                          rel-rot (Quaternion.mul &p-irot (TmblasPocket.rot cp))
+                          cmom    (MlasMoment.rescale-to-parent
+                                    (TmblasPocket.root-moment cp)
+                                    &pos-in &rel-rot s-ratio
+                                    (+ CTMBLAS_CHILD_OWNER_BASE cid))]
+                      (Array.push-back! &all-src cmom)))))
+              (let [pock (Array.unsafe-nth (TmblasWorld.pockets world) pid)]
+                (do
+                  (ignore (MlasTree.build! (TmblasPocket.mlas pock) &all-src 10))
+                  (let [rm (MlasTree.root-moment (TmblasPocket.mlas pock))]
+                    (TmblasPocket.set-root-moment! pock rm)))))))
+
+        ;; Pass 2: Top-Down `M2L` (Coarsest -> Finest)
+        (for [ridx 0 m]
+          (let [idx    (- (- m 1) ridx)
+                pid    @(Array.unsafe-nth &order idx)
+                par-id @(TmblasPocket.parent-pocket (Array.unsafe-nth (TmblasWorld.pockets world) pid))]
+            (if (< par-id 0)
+              (TmblasPocket.set-ambient-field!
+                (Array.unsafe-nth (TmblasWorld.pockets world) pid)
+                (MlasLocalTaylor.zero))
+              (let [c-anc   @(TmblasPocket.anchor (Array.unsafe-nth (TmblasWorld.pockets world) pid))
+                    c-scl   @(TmblasPocket.scale  (Array.unsafe-nth (TmblasWorld.pockets world) pid))
+                    c-rot   @(TmblasPocket.rot    (Array.unsafe-nth (TmblasWorld.pockets world) pid))
+                    par     (Array.unsafe-nth (TmblasWorld.pockets world) par-id)
+                    pos-in  (world-pos->pocket-local par &c-anc)
+                    s-ratio (InfiniteScale.ratio-f64 &c-scl (TmblasPocket.scale par))
+                    rel-rot (Quaternion.mul (TmblasPocket.inv-rot par) &c-rot)
+                    ;; Exclude BOTH this child pocket's M2M proxy AND its host instance's self-bricks!
+                    host-id @(TmblasPocket.host-inst-id (Array.unsafe-nth (TmblasWorld.pockets world) pid))
+                    m2l-par (MlasTree.eval-local-taylor-excluding2
+                              (TmblasPocket.mlas par) &pos-in th gc kec eps
+                              (+ CTMBLAS_CHILD_OWNER_BASE pid) host-id)
+                    tot-par (MlasLocalTaylor.add-ambient
+                              (TmblasPocket.ambient-field par) &m2l-par &pos-in)
+                    c-amb   (MlasLocalTaylor.transform-to-child &tot-par &rel-rot s-ratio)]
+                (TmblasPocket.set-ambient-field!
+                  (Array.unsafe-nth (TmblasWorld.pockets world) pid)
+                  c-amb))))))))
+
+  ;; Evaluate combined Macro-Ambient (`M2L` + `3x3` Tidal Hessian) + Local-Pocket (`MLAS` Barnes-Hut)
+  ;; field at `local-pt` inside `pocket-id`, excluding `skip-owner` AND any child pocket riding inside
+  ;; `skip-owner` (strict Newton's 3rd Law across nested scale pockets!)
+  (defn eval-total-field-excluding [world pocket-id local-pt skip-owner]
+    (let [pock   (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
+          kids   (TmblasPocket.children pock)
+          skip-b -1]
+      (do
+        (when (>= skip-owner 0)
+          (for [k 0 (Array.length kids)]
+            (let [cid @(Array.unsafe-nth kids k)
+                  cp  (Array.unsafe-nth (TmblasWorld.pockets world) cid)]
+              (when (and @(TmblasPocket.active cp) (= @(TmblasPocket.host-inst-id cp) skip-owner))
+                (set! skip-b (+ CTMBLAS_CHILD_OWNER_BASE cid))))))
+        (let [loc  (MlasTree.eval-field-excluding2
+                     (TmblasPocket.mlas pock) local-pt
+                     @(TmblasWorld.bh-theta world)
+                     @(TmblasWorld.g-const world)
+                     @(TmblasWorld.ke-const world)
+                     @(TmblasWorld.eps-soft world)
+                     skip-owner skip-b)
+              amb  (TmblasPocket.ambient-field pock)
+              g-am (MlasLocalTaylor.eval-grav-at amb local-pt)]
+          (MlasFieldEval.init
+            (+ @(MlasFieldEval.phi-grav &loc) @(MlasLocalTaylor.phi-grav amb))
+            (Vector3.add (MlasFieldEval.grav &loc) &g-am)
+            @(MlasFieldEval.phi-elec &loc)
+            (Vector3.add (MlasFieldEval.elec &loc)        (MlasLocalTaylor.elec amb))
+            (Vector3.add (MlasFieldEval.mag &loc)         (MlasLocalTaylor.mag amb))
+            (Vector3.add (MlasFieldEval.vel-induced &loc) (MlasLocalTaylor.vel-induced amb))
+            (+ @(MlasFieldEval.irradiance &loc) @(MlasLocalTaylor.irradiance amb))
+            @(MlasFieldEval.visited-nodes &loc))))))
+
+  (defn eval-total-field [world pocket-id local-pt]
+    (eval-total-field-excluding world pocket-id local-pt -1))
+
+  ;; Equivalence-Principle Free-Fall Net Gravity `(g_total - host_accel)` inside a co-moving pocket!
+  ;; Cancels external monopole `g_0` to `(0,0,0)` at the free-falling host CoM while preserving `H_M2L * r`!
+  (defn eval-freefall-grav [world pocket-id local-pt skip-owner]
+    (let [pock (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
+          fev  (eval-total-field-excluding world pocket-id local-pt skip-owner)]
+      (Vector3.sub (MlasFieldEval.grav &fev) (TmblasPocket.host-accel pock))))
+
+  ;; Return active `pocket-id`s within `[min-oct .. max-oct]` binary octaves of `cam-scale`
+  (defn active-pockets-in-window [world cam-scale min-oct max-oct]
+    (let [np  (Array.length (TmblasWorld.pockets world))
+          out (the (Array Int) [])]
+      (do
+        (for [i 0 np]
+          (let [p (Array.unsafe-nth (TmblasWorld.pockets world) i)]
+            (when (and @(TmblasPocket.active p)
+                       (InfiniteScale.visible-at-gauge? (TmblasPocket.scale p) cam-scale min-oct max-oct))
+              (Array.push-back! &out i))))
+        out)))
+
+  ;; Register a `HashDag64` (including `16-byte` cyclic infinite fractals!) inside `pocket-id`!
+  ;; Encodes `(CTMBLAS_HASHDAG_TAG | (max_depth << 24) | root_id)` into `TlasEntry.blas-id` so GPU `CWBVH8`
+  ;; traversal dispatches `cblas_raycast_hashdag_cone` (`1-CLZ` cone-LOD) seamlessly!
+  (defn add-hashdag-instance! [world pocket-id local-pos local-rot local-extent dag layer-mask entity-id]
+    (let [pock  (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
+          gdim  (HashDag64.dim dag)
+          vsize (/ local-extent (Double.from-int (max 1 gdim)))
+          btag  (encode-hashdag-blas-id dag)]
+      (TlasIndex.add! (TmblasPocket.tlas pock)
+                      local-pos local-rot vsize gdim btag layer-mask entity-id)))
+
+  ;; Update a `HashDag64` instance's encoded `blas-id` in-place after Copy-on-Write (`CoW`) carving/stamping!
+  (defn update-hashdag-instance! [world pocket-id inst-id dag]
+    (let [pock (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
+          ents (TlasIndex.entries (TmblasPocket.tlas pock))]
+      (when (and (>= inst-id 0) (< inst-id (Array.length ents)))
+        (TlasEntry.set-blas-id! (Array.unsafe-nth ents inst-id) (encode-hashdag-blas-id dag)))))
+
+  ;; Pack all visible `TlasEntry` instances across all active scale pockets within `[min-oct .. max-oct]`
+  ;; of `(cam-pos, cam-scale)` into a SINGLE camera-rebased `f32` `TlasInstanceGPU` array (`16 floats`/inst)!
+  (defn pack-camera-tlas-gpu! [world cam-pos cam-scale min-oct max-oct layer-mask out-floats]
+    (let [vis (active-pockets-in-window world cam-scale min-oct max-oct)
+          cnt 0]
+      (do
+        (while (> (Array.length out-floats) 0)
+          (ignore (Array.pop-back! out-floats)))
+        (for [v 0 (Array.length &vis)]
+          (let [pid   @(Array.unsafe-nth &vis v)
+                pock  (Array.unsafe-nth (TmblasWorld.pockets world) pid)
+                s-rat (InfiniteScale.ratio-f64 (TmblasPocket.scale pock) cam-scale)
+                ents  (TlasIndex.entries (TmblasPocket.tlas pock))]
+            (for [i 0 (Array.length ents)]
+              (let [e (Array.unsafe-nth ents i)]
+                (when (and @(TlasEntry.active e)
+                           (/= (Int.bit-and @(TlasEntry.layer-mask e) layer-mask) 0))
+                  (let [inst-wpos (pocket-local->world-pos pock (TlasEntry.pos e))
+                        rel-cam   (InfinitePos.rebase-delta &inst-wpos cam-pos cam-scale)
+                        wrot      (Quaternion.mul (TmblasPocket.rot pock) (TlasEntry.rot e))
+                        wirot     (Quaternion.conjugate &wrot)
+                        vs-cam    (* @(TlasEntry.voxel-size e) s-rat)
+                        hext-cam  (* @(TlasEntry.half-ext e) s-rat)]
+                    (do
+                      (Array.push-back! out-floats (Double.to-float @(Vector3.x &rel-cam)))
+                      (Array.push-back! out-floats (Double.to-float @(Vector3.y &rel-cam)))
+                      (Array.push-back! out-floats (Double.to-float @(Vector3.z &rel-cam)))
+                      (Array.push-back! out-floats (Double.to-float vs-cam))
+
+                      (Array.push-back! out-floats (Double.to-float @(Quaternion.x &wrot)))
+                      (Array.push-back! out-floats (Double.to-float @(Quaternion.y &wrot)))
+                      (Array.push-back! out-floats (Double.to-float @(Quaternion.z &wrot)))
+                      (Array.push-back! out-floats (Double.to-float @(Quaternion.w &wrot)))
+
+                      (Array.push-back! out-floats (Double.to-float @(Quaternion.x &wirot)))
+                      (Array.push-back! out-floats (Double.to-float @(Quaternion.y &wirot)))
+                      (Array.push-back! out-floats (Double.to-float @(Quaternion.z &wirot)))
+                      (Array.push-back! out-floats (Double.to-float @(Quaternion.w &wirot)))
+
+                      (Array.push-back! out-floats (Double.to-float (Double.from-int @(TlasEntry.grid-dim e))))
+                      (Array.push-back! out-floats (ctlas-u32-as-f32 @(TlasEntry.blas-id e)))
+                      (Array.push-back! out-floats (ctlas-u32-as-f32 @(TlasEntry.layer-mask e)))
+                      (Array.push-back! out-floats (Double.to-float hext-cam))
+                      (set! cnt (+ cnt 1)))))))))
+        cnt)))
+
+  ;; Pack camera-rebased `TlasInstanceGPU`s AND build + pack a unified cross-pocket `80-byte` `CWBVH8`
+  ;; (`out-bvh-words`: `20 * node_count` `Uint32`s, `out-bvh-prims`: `prim_count` `Uint32`s) for GPU upload!
+  (defn pack-camera-cwbvh8-gpu! [world cam-pos cam-scale min-oct max-oct layer-mask
+                                 out-inst-floats bvh8-io out-bvh-words out-bvh-prims]
+    (let [n-inst (pack-camera-tlas-gpu! world cam-pos cam-scale min-oct max-oct layer-mask out-inst-floats)
+          n-node (Cwbvh8.build-from-gpu-instances! bvh8-io out-inst-floats n-inst)
+          z32    (Uint32.from-long 0l)]
+      (do
+        (ignore (Cwbvh8.pack-gpu-words! bvh8-io out-bvh-words))
+        (when (= n-node 0)
+          (for [k 0 20]
+            (Array.push-back! out-bvh-words z32)))
+        (while (> (Array.length out-bvh-prims) 0)
+          (ignore (Array.pop-back! out-bvh-prims)))
+        (let [pids (Cwbvh8.prim-ids bvh8-io)
+              np   (Array.length pids)]
+          (if (> np 0)
+            (for [i 0 np]
+              (Array.push-back! out-bvh-prims (ctlas-i2u32 @(Array.unsafe-nth pids i))))
+            (Array.push-back! out-bvh-prims z32)))
+        n-inst)))
+
+  ;; Cross-Octave Multiscale Raycaster (`InfinitePos -> Visible Pockets -> TLAS BVH -> PyramidBlas64`!)
+  ;; Returns closest voxel hit across all visible scale pockets with exact `InfinitePos` hit coordinate!
+  (defn raycast-pyramids [world blas-array ring-pool ray-origin ray-dir-world ray-scale max-dist-ray
+                          min-oct max-oct layer-mask]
+    (let [vis   (active-pockets-in-window world ray-scale min-oct max-oct)
+          nrm-d (Vector3.normalize ray-dir-world)
+          best  (TmblasMultiscaleHit.miss)]
+      (do
+        (for [v 0 (Array.length &vis)]
+          (let [pid       @(Array.unsafe-nth &vis v)
+                pock      (Array.unsafe-nth (TmblasWorld.pockets world) pid)
+                r-to-p    (InfiniteScale.ratio-f64 ray-scale (TmblasPocket.scale pock))
+                p-to-r    (InfiniteScale.ratio-f64 (TmblasPocket.scale pock) ray-scale)]
+            (when (and (> r-to-p 0.0) (> p-to-r 0.0))
+              (let [loc-o    (world-pos->pocket-local pock ray-origin)
+                    loc-d    (Quaternion.rotate (TmblasPocket.inv-rot pock) &nrm-d)
+                    cur-best @(TmblasMultiscaleHit.t-ray-scale &best)
+                    lim-r    (if (< cur-best max-dist-ray) cur-best max-dist-ray)
+                    lim-p    (* lim-r r-to-p)
+                    phit     (TlasIndex.raycast-pyramids
+                               (TmblasPocket.tlas pock) blas-array ring-pool
+                               &loc-o &loc-d lim-p layer-mask)]
+                (when @(TlasWorldHit.hit &phit)
+                  (let [t-ray (* @(TlasWorldHit.t-world &phit) p-to-r)]
+                    (when (< t-ray @(TmblasMultiscaleHit.t-ray-scale &best))
+                      (let [wpos  (pocket-local->world-pos pock (TlasWorldHit.point &phit))
+                            wnorm (Quaternion.rotate (TmblasPocket.rot pock) (TlasWorldHit.normal &phit))]
+                        (set! best
+                          (TmblasMultiscaleHit.init
+                            true
+                            pid
+                            @(TlasWorldHit.inst-id &phit)
+                            @(TlasWorldHit.blas-id &phit)
+                            @(TlasWorldHit.entity-id &phit)
+                            t-ray
+                            wpos
+                            wnorm
+                            @(TlasWorldHit.vx &phit)
+                            @(TlasWorldHit.vy &phit)
+                            @(TlasWorldHit.vz &phit)
+                            @(TlasWorldHit.payload &phit)))))))))))
+        best)))
+)

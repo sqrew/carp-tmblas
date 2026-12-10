@@ -1,0 +1,82 @@
+;; =============================================================================
+;; carp-tmblas / tmblas_pocket.carp
+;; Unified Infinite-Scale `TLAS + MLAS + BLAS` Pocket & World Data Structures
+;;
+;; Unifies:
+;;   - `carp-coords` (`InfinitePos`, `InfiniteScale`, `ScaleWindow`)
+;;   - `carp-tlas`   (`TlasIndex` single-scale OBB/BVH & `CWBVH8` + ray routing)
+;;   - `carp-mlas`   (`MlasTree` stackless Barnes-Hut + `M2M` / `M2L` tidal fields)
+;;   - `carp-blas`   (`PyramidBlas64` / `TreeBlas64` / `HashDag64` voxel bricks)
+;; =============================================================================
+
+(load-once "../carp-tlas/carp-tlas.carp")
+(load-once "../carp-mlas/carp-mlas.carp")
+
+(use Double)
+(use Vector3)
+(use Quaternion)
+
+;; Cached unit-frame (`pos = 0, rot = identity, vsize = 1.0`) brick multipoles for a dynamic TLAS instance!
+;; Automatically transformed by live `(pos, rot, voxel-size)` during `propagate-fields!` (`0` spawn ghosts!).
+(deftype TmblasInstSource [
+  inst-id      Int
+  blas-id      Int
+  voxel-mass   Double
+  voxel-charge Double
+  voxel-lum    Double
+  solid-only   Bool
+  unit-moments (Array MlasMoment)
+])
+
+(deftype TmblasPocket [
+  pocket-id        Int
+  active           Bool
+  parent-pocket    Int                    ;; -1 if root scale pocket, >= 0 if nested inside a parent pocket
+  host-inst-id     Int                    ;; -1 or `TlasIndex` inst-id in `parent-pocket` carrying this pocket!
+  anchor           InfinitePos            ;; Exact `10^+/-1,000,000` m world origin of this pocket
+  scale            InfiniteScale          ;; `1.0` local distance unit in this pocket = `scale` meters
+  rot              Quaternion             ;; Pocket Local -> World unit orientation
+  inv-rot          Quaternion             ;; World -> Pocket Local unit orientation
+  tlas             TlasIndex              ;; Single-scale BVH of `BLAS` instances inside this pocket
+  explicit-sources (Array MlasMoment)     ;; Explicit point/field sources (`add-field-source!`) in local coords
+  inst-sources     (Array TmblasInstSource) ;; Dynamic BLAS-bound multipole templates (`add-pyramid-instance!`)
+  local-sources    (Array MlasMoment)     ;; Live merged `explicit-sources + transformed inst-sources`
+  mlas             MlasTree               ;; Stackless Barnes-Hut tree over `local-sources` + child-pocket `M2M` roots
+  root-moment      MlasMoment             ;; Homogenized `M2M` root multipole of this pocket (in pocket-local units)
+  ambient-field    MlasLocalTaylor        ;; Top-down `M2L` macro background field (g, E, B, u, I_rad, 3x3 H_tidal)
+  host-accel       (Vector3 Double)       ;; Co-moving host orbital acceleration in pocket gauge (Equivalence Principle!)
+  children         (Array Int)            ;; Nested finer child `pocket-id`s
+])
+
+(deftype TmblasMultiscaleHit [
+  hit         Bool
+  pocket-id   Int
+  inst-id     Int
+  blas-id     Int
+  entity-id   Int
+  t-ray-scale Double           ;; Hit distance in caller's `ray-scale` units
+  world-pos   InfinitePos      ;; Exact bi-infinite `InfinitePos` hit coordinate!
+  world-norm  (Vector3 Double) ;; World-space surface normal
+  vx          Int
+  vy          Int
+  vz          Int
+  payload     Uint32
+])
+
+(defmodule TmblasMultiscaleHit
+  (defn miss []
+    (TmblasMultiscaleHit.init
+      false -1 -1 -1 -1 1000000000.0
+      (InfinitePos.zero)
+      (Vector3.init 0.0 1.0 0.0)
+      0 0 0 (Uint32.from-long 0l)))
+)
+
+(deftype TmblasWorld [
+  pockets    (Array TmblasPocket)
+  world-seed Long
+  g-const    Double
+  ke-const   Double
+  bh-theta   Double
+  eps-soft   Double
+])

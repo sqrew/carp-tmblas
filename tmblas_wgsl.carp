@@ -1,0 +1,65 @@
+;; =============================================================================
+;; carp-tmblas / tmblas_wgsl.carp
+;; Unified Dawn/Tint-Strict WGSL Multiscale World Header Composing:
+;;   - `InfiniteCoordsWGSL` (Shepard morphing scale bands)
+;;   - `TlasWGSL`           (Camera-rebased multi-scale instance transforms)
+;;   - `MlasWGSL`           (Stackless Barnes-Hut + `M2L` tidal Taylor fields)
+;;   - `BlasWGSL`           (`64-tree` bitmask & `FOLD_BIT` ray/brick primitives)
+;; =============================================================================
+
+(defmodule TmblasWGSL
+  (defn unified-multiscale-wgsl [num-shepard-bands period-bits mlas-array-var]
+    (String.concat &[
+      (BlasWGSL.common-bitmask-wgsl)
+      (TlasWGSL.instance-transforms-wgsl)
+      (InfiniteCoordsWGSL.scale-window-wgsl num-shepard-bands period-bits)
+      (MlasWGSL.barnes-hut-wgsl mlas-array-var)
+      @"\n// --- carp-tmblas: Unified Macro-M2L + Local-MLAS + Shepard Fractal Field ---\n"
+      @"const CTMBLAS_HASHDAG_TAG: u32 = 0x40000000u;\n\n"
+      @"fn ctmblas_is_hashdag_id(bid: u32) -> bool {\n"
+      @"    return (bid & CTMBLAS_HASHDAG_TAG) != 0u;\n"
+      @"}\n\n"
+      @"fn ctmblas_hashdag_depth(bid: u32) -> u32 {\n"
+      @"    return (bid >> 24u) & 0x3Fu;\n"
+      @"}\n\n"
+      @"fn ctmblas_hashdag_root(bid: u32) -> u32 {\n"
+      @"    return bid & 0x00FFFFFFu;\n"
+      @"}\n\n"
+      @"fn ctmblas_eval_total_field_excluding(\n"
+      @"    local_pt: vec3<f32>,\n"
+      @"    amb: MlasLocalTaylorGPU,\n"
+      @"    num_mlas_nodes: u32,\n"
+      @"    theta2: f32,\n"
+      @"    g_c: f32,\n"
+      @"    ke_c: f32,\n"
+      @"    eps2: f32,\n"
+      @"    skip_owner: i32\n"
+      @") -> MlasFieldGPU {\n"
+      @"    var f = cmlas_eval_barnes_hut(num_mlas_nodes, local_pt, theta2, g_c, ke_c, eps2, skip_owner);\n"
+      @"    let g_amb = cmlas_eval_local_grav(amb, local_pt);\n"
+      @"    f.grav_phi = vec4<f32>(f.grav_phi.xyz + g_amb, f.grav_phi.w + amb.origin_phi.w);\n"
+      @"    f.elec_phi = vec4<f32>(f.elec_phi.xyz + amb.elec.xyz, f.elec_phi.w);\n"
+      @"    f.mag_irr  = f.mag_irr + vec4<f32>(amb.mag.xyz, amb.grav_irr.w);\n"
+      @"    f.vel_vis  = vec4<f32>(f.vel_vis.xyz + amb.vel.xyz, f.vel_vis.w);\n"
+      @"    return f;\n"
+      @"}\n\n"
+      @"fn ctmblas_eval_total_field(\n"
+      @"    local_pt: vec3<f32>,\n"
+      @"    amb: MlasLocalTaylorGPU,\n"
+      @"    num_mlas_nodes: u32,\n"
+      @"    theta2: f32,\n"
+      @"    g_c: f32,\n"
+      @"    ke_c: f32,\n"
+      @"    eps2: f32\n"
+      @") -> MlasFieldGPU {\n"
+      @"    return ctmblas_eval_total_field_excluding(local_pt, amb, num_mlas_nodes, theta2, g_c, ke_c, eps2, -1);\n"
+      @"}\n"
+    ]))
+
+  ;; Composes `80-Byte` `CWBVH8` Front-to-Back Priority-Stack Traversal + `HashDag64` `1-CLZ` Cone-LOD Raymarcher!
+  (defn cwbvh8-and-hashdag-wgsl [cwbvh-nodes-var cwbvh-prims-var dag-nodes-var dag-children-var]
+    (String.concat &[
+      (TlasWGSL.cwbvh8-traversal-wgsl cwbvh-nodes-var cwbvh-prims-var)
+      (BlasWGSL.cone-lod-and-hashdag-wgsl dag-nodes-var dag-children-var)
+    ]))
+)
