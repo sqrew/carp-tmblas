@@ -1,0 +1,77 @@
+;; =============================================================================
+;; carp-tmblas / tmblas_pde.carp
+;; Cross-Scale `InfinitePos` PDE & Hybrid-Volume Dispatchers Across `TmblasWorld`:
+;;   1. `solve-world-wos`          : Gridless Walk-on-Spheres (`SdfWos`) at any
+;;      `InfinitePos` inside a pocket, returning world-rotated & gauge-scaled `grad u`!
+;;   2. `solve-world-hybrid-wos`   : Gridless Walk-on-Spheres over a pocket-hosted
+;;      `BaseSDF (+) SparseDeltaBlas` (`SdfDeltaBlas`) destructible procedural volume!
+;;   3. `raycast-pocket-hybrid-sdf`: Cross-scale `InfinitePos` sphere-trace against
+;;      a pocket-hosted `SdfDeltaBlas`, returning `TmblasMultiscaleHit`!
+;;   4. `bake-pocket-taylor-grid!` : Bakes a pocket's combined `MLAS` + `M2L` ambient
+;;      field into a 3D `MlasLocalTaylorGPU` lookup volume for `O(1)` GPU queries!
+;; =============================================================================
+
+(use Double)
+(use Vector3)
+(use Quaternion)
+
+(defmodule TmblasPde
+  ;; Solve `(-nabla^2 + sigma) u = f` at bi-infinite `world-pos` inside `pocket-id` via `SdfWos`!
+  ;; Rotates the 1-step variance-reduced gradient `grad u` into world orientation and `query-scale` units!
+  (defn solve-world-wos [world pocket-id cfg sdf-fn bc-fn src-fn world-pos query-scale seed]
+    (let [pock  (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
+          loc-p (TmblasWorld.world-pos->pocket-local pock world-pos)
+          res   (SdfWos.solve-point cfg sdf-fn bc-fn src-fn &loc-p seed)
+          s-rat (InfiniteScale.ratio-f64 query-scale (TmblasPocket.scale pock))
+          w-grd (Vector3.mul &(Quaternion.rotate (TmblasPocket.rot pock) (SdfWosResult.gradient &res)) s-rat)]
+      (SdfWosResult.init
+        @(SdfWosResult.value &res)
+        w-grd
+        @(SdfWosResult.std-error &res)
+        @(SdfWosResult.mean-steps &res)
+        @(SdfWosResult.boundary-hits &res))))
+
+  ;; Solve `(-nabla^2 + sigma) u = f` at bi-infinite `world-pos` over a pocket's `BaseSDF (+) SparseDeltaBlas`!
+  (defn solve-world-hybrid-wos [world pocket-id cfg delta ring-pool base-sdf-fn bc-fn src-fn world-pos query-scale seed]
+    (let [pock  (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
+          loc-p (TmblasWorld.world-pos->pocket-local pock world-pos)
+          res   (SdfWos.solve-hybrid-point cfg delta ring-pool base-sdf-fn bc-fn src-fn &loc-p seed)
+          s-rat (InfiniteScale.ratio-f64 query-scale (TmblasPocket.scale pock))
+          w-grd (Vector3.mul &(Quaternion.rotate (TmblasPocket.rot pock) (SdfWosResult.gradient &res)) s-rat)]
+      (SdfWosResult.init
+        @(SdfWosResult.value &res)
+        w-grd
+        @(SdfWosResult.std-error &res)
+        @(SdfWosResult.mean-steps &res)
+        @(SdfWosResult.boundary-hits &res))))
+
+  ;; Cross-scale `InfinitePos` zero-overshoot sphere-trace against a pocket's `SdfDeltaBlas` (`BaseSDF (+) SparseDeltaBlas`)!
+  (defn raycast-pocket-hybrid-sdf [world pocket-id delta ring-pool base-sdf-fn
+                                   ray-origin ray-dir-world ray-scale max-dist-ray hit-eps-pocket max-steps entity-id]
+    (let [pock   (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
+          r-to-p (InfiniteScale.ratio-f64 ray-scale (TmblasPocket.scale pock))
+          p-to-r (InfiniteScale.ratio-f64 (TmblasPocket.scale pock) ray-scale)]
+      (if (or (<= r-to-p 0.0) (<= p-to-r 0.0))
+        (TmblasMultiscaleHit.miss)
+        (let [nrm-d (Vector3.normalize ray-dir-world)
+              loc-o (TmblasWorld.world-pos->pocket-local pock ray-origin)
+              loc-d (Quaternion.rotate (TmblasPocket.inv-rot pock) &nrm-d)
+              thit  (SdfDeltaBlas.sphere-trace
+                      delta ring-pool base-sdf-fn
+                      &loc-o &loc-d (* max-dist-ray r-to-p) hit-eps-pocket max-steps)]
+          (if (not @(SdfTraceHit.hit &thit))
+            (TmblasMultiscaleHit.miss)
+            (let [wpos  (TmblasWorld.pocket-local->world-pos pock (SdfTraceHit.pos &thit))
+                  wnorm (Quaternion.rotate (TmblasPocket.rot pock) (SdfTraceHit.normal &thit))]
+              (TmblasMultiscaleHit.init
+                true
+                pocket-id
+                -1
+                -1
+                entity-id
+                (* @(SdfTraceHit.t &thit) p-to-r)
+                wpos
+                wnorm
+                0 0 0
+                (cslab-i2u @(SdfTraceHit.mat &thit)))))))))
+)

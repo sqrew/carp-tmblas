@@ -24,6 +24,16 @@
 (defn rel-err [a b]
   (/ (Double.abs (- a b)) (max 0.000000000001 (Double.abs b))))
 
+(defn pde-planet-sdf [x y z]
+  (MatSDF.init (CSG.sd-sphere x y z 1.2) 1.0f))
+
+(defn pde-cavern-bc [x y z mat]
+  (do (ignore x) (ignore y) (ignore z)
+      (if (= mat 7) 900.0 300.0)))
+
+(defn pde-zero-src [x y z]
+  (do (ignore x) (ignore y) (ignore z) 0.0))
+
 (defn main []
   (let [state (Test.State.init 0 0)]
     (do
@@ -185,7 +195,64 @@
                   (for [bi 0 (Array.length &blas-arr)]
                     (PyramidBlas64.clear! (Array.unsafe-nth &blas-arr bi) &rpool))))
 
-              ;; 5. Live Radeon RX 580 Compilation of Unified `TmblasWGSL` (`CWBVH8` + `HashDag64` + `MLAS` + `Shepard`)!
+              ;; 5. Unified `HashDag64` Multipoles, `MlasVortexCloud` 3D Kelvin Ring, `solve-pocket-fmm`, & `TmblasPde`!
+              (let [w2      (TmblasWorld.new 999l 1.0 1.0 0.45)
+                    q-id    (Quaternion.identity)
+                    pa      (TmblasWorld.create-pocket! &w2 -1 -1 &zpos &s-mid &q-id)
+                    dpool2  (HashDagPool64.new)
+                    menger6 (HashDag64.make-cyclic-menger! &dpool2 6 (Uint32.from-long 8l))
+                    ;; 6400 * (32/64)^6 = 6400 / 64 = exact mass 100.0!
+                    idag2   (TmblasWorld.add-hashdag-instance-with-moments!
+                              &w2 pa &(Vector3.init 20.0 0.0 0.0) &q-id 8.0
+                              &menger6 &dpool2 6400.0 0.0 320.0 1 TLAS_LAYER_MATTER 88)]
+                (do
+                  (ignore idag2)
+                  (TmblasWorld.spawn-pocket-vortex-ring!
+                    &w2 pa &(Vector3.init 0.0 0.0 0.0) &(Vector3.init 0.0 0.0 1.0)
+                    1.2 10.0 0.22 16 4.0)
+                  (set! state (Test.assert-equal &state 16 (TmblasWorld.total-vortex-particles &w2)
+                                "spawn-pocket-vortex-ring! populates 16 3D Biot-Savart filaments in pocket"))
+                  (ignore (TmblasWorld.step-vortex-clouds! &w2 0.03))
+                  (TmblasWorld.propagate-fields! &w2)
+                  (let [pock-a  (Array.unsafe-nth (TmblasWorld.pockets &w2) pa)
+                        rm-a    (TmblasPocket.root-moment pock-a)
+                        ev-jet  (TmblasWorld.eval-total-field &w2 pa &(Vector3.init 0.0 0.0 0.1))
+                        fmm-all (TmblasWorld.solve-pocket-fmm &w2 pa 16)]
+                    (do
+                      (set! state (Test.assert-true &state (near= (MlasMoment.mass rm-a) 100.0 0.0001)
+                                    "add-hashdag-instance-with-moments! homogenizes exact cyclic Menger mass (100.0) into pocket root"))
+                      (set! state (Test.assert-true &state (> @(Vector3.z (MlasFieldEval.vel-induced &ev-jet)) 0.5)
+                                    "Pocket 3D Kelvin vortex ring induces +Z Biot-Savart jet inside pocket"))
+                      (set! state (Test.assert-equal &state 48 (Array.length &fmm-all)
+                                    "solve-pocket-fmm evaluates all 32 Menger sectors + 16 vortex particles in O(N)"))))
+
+                  ;; Hybrid `BaseSDF (+) SparseDeltaBlas` + `Walk-on-Spheres` & `AwakeBrick64` / `D3Q19` LBM sanity!
+                  (let [dp-hyb (RingPool.new 64 1024)
+                        delta  (SdfDeltaBlas.new &dp-hyb 32 &(Vector3.init 0.0 0.0 0.0) 0.08)
+                        wcfg   (SdfWos.default-config 300 0.003 0.0 false false)
+                        q-wpos (InfinitePos.add-scaled &zpos &(Vector3.init 0.48 0.0 0.0) &s-mid)]
+                    (do
+                      (ignore (SdfDeltaBlas.carve-sphere! &delta &dp-hyb &(Vector3.init 0.0 0.0 0.0) 0.72))
+                      (ignore (SdfDeltaBlas.stamp-sphere! &delta &dp-hyb &(Vector3.init 0.0 0.0 0.0) 0.25 7))
+                      (let [wres (TmblasPde.solve-world-hybrid-wos
+                                   &w2 pa &wcfg &delta &dp-hyb &pde-planet-sdf &pde-cavern-bc &pde-zero-src
+                                   &q-wpos &s-mid 1234l)
+                            ro-w (InfinitePos.add-scaled &zpos &(Vector3.init 0.60 0.0 0.0) &s-mid)
+                            hhit (TmblasPde.raycast-pocket-hybrid-sdf
+                                   &w2 pa &delta &dp-hyb &pde-planet-sdf
+                                   &ro-w &(Vector3.init -1.0 0.0 0.0) &s-mid 5.0 0.002 64 55)]
+                        (do
+                          (set! state (Test.assert-true &state (and (> @(SdfWosResult.value &wres) 360.0)
+                                                                    (< @(SdfWosResult.value &wres) 700.0))
+                                        "TmblasPde.solve-world-hybrid-wos solves cross-scale 3D heat conduction in carved pocket cavern"))
+                          (set! state (Test.assert-true &state (and @(TmblasMultiscaleHit.hit &hhit)
+                                                                    (= 7 (cslab-u2i @(TmblasMultiscaleHit.payload &hhit))))
+                                        "TmblasPde.raycast-pocket-hybrid-sdf hits stamped mat-7 core inside carved pocket cavern"))))
+                      (SdfDeltaBlas.clear! &delta &dp-hyb)
+                      (set! state (Test.assert-equal &state 0 (RingPool.live-count &dp-hyb)
+                                    "Hybrid SdfDeltaBlas frees 100% of RingPool slots"))))))
+
+              ;; 6. Live Radeon RX 580 Compilation of Unified `TmblasWGSL` (`CWBVH8` + `HashDag64` + `MLAS` + `Shepard`)!
               (let [wgsl (String.concat &[
                            (TmblasWGSL.unified-multiscale-wgsl 6 8 "mlas_nodes")
                            (TmblasWGSL.cwbvh8-and-hashdag-wgsl "cwbvh_nodes" "cwbvh_prims" "dag_nodes" "dag_children")

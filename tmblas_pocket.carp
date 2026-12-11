@@ -1,22 +1,28 @@
 ;; =============================================================================
 ;; carp-tmblas / tmblas_pocket.carp
-;; Unified Infinite-Scale `TLAS + MLAS + BLAS` Pocket & World Data Structures
+;; Unified Infinite-Scale `TLAS + MLAS + BLAS + PDE` Pocket & World Structures
 ;;
 ;; Unifies:
-;;   - `carp-coords` (`InfinitePos`, `InfiniteScale`, `ScaleWindow`)
-;;   - `carp-tlas`   (`TlasIndex` single-scale OBB/BVH & `CWBVH8` + ray routing)
-;;   - `carp-mlas`   (`MlasTree` stackless Barnes-Hut + `M2M` / `M2L` tidal fields)
-;;   - `carp-blas`   (`PyramidBlas64` / `TreeBlas64` / `HashDag64` voxel bricks)
+;;   - `carp-coords`   (`InfinitePos`, `InfiniteScale`, `ScaleWindow`)
+;;   - `carp-tlas`     (`TlasIndex` single-scale OBB/BVH & `CWBVH8` + ray routing)
+;;   - `carp-mlas`     (`MlasTree`, Dehnen Dual-Tree `MlasFmm`, & 3D `MlasVortexCloud`)
+;;   - `carp-blas`     (`PyramidBlas64` / `TreeBlas64` / `HashDag64` voxel bricks)
+;;   - `carp-sdf-blas` (`SdfDeltaBlas` `BaseSDF (+) SparseDeltaBlas` & `SdfWos` PDE)
+;;   - `carp-wave-pde` (`WaveSparseCA` `1-u32` `AwakeBrick64` & `WaveMultigrid` V-Cycle)
+;;   - `carp-lbm`      (`SparseLbm64` folded-brick `D3Q19` & `LbmCoupler`)
 ;; =============================================================================
 
 (load-once "../carp-tlas/carp-tlas.carp")
 (load-once "../carp-mlas/carp-mlas.carp")
+(load-once "../carp-sdf-blas/carp-sdf-blas.carp")
+(load-once "../carp-wave-pde/carp-wave-pde.carp")
+(load-once "../carp-lbm/carp-lbm.carp")
 
 (use Double)
 (use Vector3)
 (use Quaternion)
 
-;; Cached unit-frame (`pos = 0, rot = identity, vsize = 1.0`) brick multipoles for a dynamic TLAS instance!
+;; Cached unit-frame (`pos = 0, rot = identity, vsize = 1.0`) brick multipoles for a dynamic `PyramidBlas64` instance!
 ;; Automatically transformed by live `(pos, rot, voxel-size)` during `propagate-fields!` (`0` spawn ghosts!).
 (deftype TmblasInstSource [
   inst-id      Int
@@ -28,24 +34,37 @@
   unit-moments (Array MlasMoment)
 ])
 
+;; Cached unit-cube (`pos = 0, rot = identity, half_ext = 1.0`) memoized multipoles for a `16-byte` Cyclic/CoW `HashDag64`!
+;; Automatically scaled by `half_ext` and rotated by `TlasEntry.rot` during `propagate-fields!`.
+(deftype TmblasDagSource [
+  inst-id           Int
+  full-solid-mass   Double
+  full-solid-charge Double
+  full-solid-lum    Double
+  emit-steps        Int
+  unit-moments      (Array MlasMoment)
+])
+
 (deftype TmblasPocket [
   pocket-id        Int
   active           Bool
-  parent-pocket    Int                    ;; -1 if root scale pocket, >= 0 if nested inside a parent pocket
-  host-inst-id     Int                    ;; -1 or `TlasIndex` inst-id in `parent-pocket` carrying this pocket!
-  anchor           InfinitePos            ;; Exact `10^+/-1,000,000` m world origin of this pocket
-  scale            InfiniteScale          ;; `1.0` local distance unit in this pocket = `scale` meters
-  rot              Quaternion             ;; Pocket Local -> World unit orientation
-  inv-rot          Quaternion             ;; World -> Pocket Local unit orientation
-  tlas             TlasIndex              ;; Single-scale BVH of `BLAS` instances inside this pocket
-  explicit-sources (Array MlasMoment)     ;; Explicit point/field sources (`add-field-source!`) in local coords
-  inst-sources     (Array TmblasInstSource) ;; Dynamic BLAS-bound multipole templates (`add-pyramid-instance!`)
-  local-sources    (Array MlasMoment)     ;; Live merged `explicit-sources + transformed inst-sources`
-  mlas             MlasTree               ;; Stackless Barnes-Hut tree over `local-sources` + child-pocket `M2M` roots
-  root-moment      MlasMoment             ;; Homogenized `M2M` root multipole of this pocket (in pocket-local units)
-  ambient-field    MlasLocalTaylor        ;; Top-down `M2L` macro background field (g, E, B, u, I_rad, 3x3 H_tidal)
-  host-accel       (Vector3 Double)       ;; Co-moving host orbital acceleration in pocket gauge (Equivalence Principle!)
-  children         (Array Int)            ;; Nested finer child `pocket-id`s
+  parent-pocket    Int                       ;; -1 if root scale pocket, >= 0 if nested inside a parent pocket
+  host-inst-id     Int                       ;; -1 or `TlasIndex` inst-id in `parent-pocket` carrying this pocket!
+  anchor           InfinitePos               ;; Exact `10^+/-1,000,000` m world origin of this pocket
+  scale            InfiniteScale             ;; `1.0` local distance unit in this pocket = `scale` meters
+  rot              Quaternion                ;; Pocket Local -> World unit orientation
+  inv-rot          Quaternion                ;; World -> Pocket Local unit orientation
+  tlas             TlasIndex                 ;; Single-scale BVH of `BLAS` instances inside this pocket
+  explicit-sources (Array MlasMoment)        ;; Explicit point/field sources (`add-field-source!`) in local coords
+  inst-sources     (Array TmblasInstSource)  ;; Dynamic `PyramidBlas64`-bound multipole templates
+  dag-sources      (Array TmblasDagSource)   ;; Memoized `HashDag64` fractal/CoW multipole templates
+  vortex-cloud     MlasVortexCloud           ;; Live 3D Lagrangian Kelvin Vortex Rings & Blast Pulses (`VPM`)!
+  local-sources    (Array MlasMoment)        ;; Live merged `explicit + inst + dag + vortex` multipoles
+  mlas             MlasTree                  ;; Stackless Barnes-Hut tree over `local-sources` + child-pocket `M2M` roots
+  root-moment      MlasMoment                ;; Homogenized `M2M` root multipole of this pocket (in pocket-local units)
+  ambient-field    MlasLocalTaylor           ;; Top-down `M2L` macro background field (g, E, B, u, I_rad, 3x3 H_tidal)
+  host-accel       (Vector3 Double)          ;; Co-moving host orbital acceleration in pocket gauge (Equivalence Principle!)
+  children         (Array Int)               ;; Nested finer child `pocket-id`s
 ])
 
 (deftype TmblasMultiscaleHit [

@@ -1,7 +1,8 @@
 ;; =============================================================================
 ;; carp-tmblas / tmblas_hierarchy.carp
-;; Cross-Octave `M2M` Homogenization, `M2L` Ambient Field Cascade, Dynamic
-;; Ghost-Free Moving Instance Multipoles, Equivalence-Principle Free-Fall,
+;; Cross-Octave `M2M` Homogenization, `M2L` Ambient Field Cascade, Dehnen Dual-Tree
+;; `O(N)` `MlasFmm` Pocket Solving, Memoized Cyclic/CoW `HashDag64` Multipoles,
+;; 3D `MlasVortexCloud` Kelvin Vortex Rings, Equivalence-Principle Free-Fall,
 ;; Co-Moving Nested Pocket `shift-frame`, & Multiscale Raycast
 ;; =============================================================================
 
@@ -16,6 +17,7 @@
 
   (defn hashdag-blas-id? [blas-id]
     (>= blas-id CTMBLAS_HASHDAG_TAG))
+
   (defn new [world-seed g-const ke-const bh-theta]
     (TmblasWorld.init
       []
@@ -43,6 +45,7 @@
     (let [pid  (Array.length (TmblasWorld.pockets world))
           qn   (Quaternion.normalize rot)
           qi   (Quaternion.conjugate &qn)
+          th   @(TmblasWorld.bh-theta world)
           pock (TmblasPocket.init
                  pid
                  true
@@ -55,6 +58,8 @@
                  (TlasIndex.new 0.05)
                  []
                  []
+                 []
+                 (MlasVortexCloud.new 0.002 th)
                  []
                  (MlasTree.new)
                  (MlasMoment.zero)
@@ -78,14 +83,26 @@
                     blas &z3 &q0 1.0 vm vq vl solid-only? inst-id &umoms)))
         umoms)))
 
-  ;; Rebuild `pocket.local-sources` from `explicit-sources` + live `(pos, rot, vsize)`-transformed `inst-sources`!
-  ;; Eliminates 100% of `t = 0` spawn-point multipole ghosts when instances move, rotate, or despawn!
+  (defn- extract-unit-dag-moments [dag dag-pool fm fq fl emit-steps inst-id]
+    (let [umoms (the (Array MlasMoment) [])
+          z3    (Vector3.init 0.0 0.0 0.0)
+          q0    (Quaternion.identity)]
+      (do
+        (when (> (+ (Double.abs fm) (+ (Double.abs fq) (Double.abs fl))) 0.0)
+          (ignore (MlasReducer.append-hashdag-moments!
+                    dag dag-pool &z3 &q0 1.0 fm fq fl emit-steps inst-id &umoms)))
+        umoms)))
+
+  ;; Rebuild `pocket.local-sources` from `explicit-sources` + live pose-transformed `inst-sources`,
+  ;; memoized `dag-sources` (`HashDag64`), and live 3D `vortex-cloud` (`MlasVortexCloud`) filaments!
   (defn- sync-pocket-local-sources! [pock]
     (let [out  @(TmblasPocket.explicit-sources pock)
           isrc (TmblasPocket.inst-sources pock)
+          dsrc (TmblasPocket.dag-sources pock)
           ents (TlasIndex.entries (TmblasPocket.tlas pock))
           ne   (Array.length ents)]
       (do
+        ;; 1. Dynamic `PyramidBlas64` instances
         (for [i 0 (Array.length isrc)]
           (let [src (Array.unsafe-nth isrc i)
                 iid @(TmblasInstSource.inst-id src)]
@@ -104,6 +121,30 @@
                             wctr (Vector3.add epos &(Quaternion.rotate erot &sctr))
                             wmom (MlasMoment.rescale-to-parent um &wctr erot evs iid)]
                         (Array.push-back! &out wmom)))))))))
+
+        ;; 2. Memoized `16-byte` Cyclic & CoW `HashDag64` instances
+        (for [d 0 (Array.length dsrc)]
+          (let [ds  (Array.unsafe-nth dsrc d)
+                iid @(TmblasDagSource.inst-id ds)]
+            (when (and (>= iid 0) (< iid ne))
+              (let [ent (Array.unsafe-nth ents iid)]
+                (when @(TlasEntry.active ent)
+                  (let [epos  (TlasEntry.pos ent)
+                        erot  (TlasEntry.rot ent)
+                        ehext @(TlasEntry.half-ext ent)
+                        umoms (TmblasDagSource.unit-moments ds)
+                        nu    (Array.length umoms)]
+                    (for [u 0 nu]
+                      (let [um   (Array.unsafe-nth umoms u)
+                            uctr (MlasMoment.center um)
+                            sctr (Vector3.mul &uctr ehext)
+                            wctr (Vector3.add epos &(Quaternion.rotate erot &sctr))
+                            wmom (MlasMoment.rescale-to-parent um &wctr erot ehext iid)]
+                        (Array.push-back! &out wmom)))))))))
+
+        ;; 3. Live 3D Kelvin Vortex Rings & Blast Pulses (`MlasVortexCloud`)
+        (ignore (MlasVortexCloud.append-moments! (TmblasPocket.vortex-cloud pock) &out))
+
         (TmblasPocket.set-local-sources! pock out))))
 
   ;; Register a `PyramidBlas64` instance inside `pocket-id` (inserts into local `TLAS` AND caches
@@ -152,6 +193,53 @@
       (do
         (Array.push-back! (TmblasPocket.explicit-sources pock) @moment)
         (sync-pocket-local-sources! pock))))
+
+  ;; Spawn a live self-propelling 3D Kelvin Vortex Ring inside `pocket-id`'s `MlasVortexCloud`!
+  (defn spawn-pocket-vortex-ring! [world pocket-id local-center local-axis radius gamma core-sigma num-segments max-age]
+    (let [pock (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)]
+      (do
+        (MlasVortexCloud.spawn-vortex-ring!
+          (TmblasPocket.vortex-cloud pock)
+          local-center local-axis radius gamma core-sigma num-segments max-age)
+        (sync-pocket-local-sources! pock))))
+
+  ;; Spawn an isotropic acoustic/blast volume-rate source (`+vdot` expansion or `-vdot` implosion) inside `pocket-id`!
+  (defn spawn-pocket-blast-pulse! [world pocket-id local-pos vdot core-sigma duration]
+    (let [pock (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)]
+      (do
+        (MlasVortexCloud.spawn-blast-pulse!
+          (TmblasPocket.vortex-cloud pock)
+          local-pos vdot core-sigma duration)
+        (sync-pocket-local-sources! pock))))
+
+  ;; Step all active pockets' 3D `MlasVortexCloud`s via `RK2` + Dehnen Dual-Tree `O(N)` `MlasFmm` Biot-Savart
+  ;; + `O(1)` `M2L` 3D Helmholtz vortex stretching! Returns total active vortex particle count across all pockets.
+  (defn step-vortex-clouds! [world dt]
+    (let [pocks (TmblasWorld.pockets world)
+          np    (Array.length pocks)
+          tot   0]
+      (do
+        (for [i 0 np]
+          (let [pock (Array.unsafe-nth pocks i)]
+            (when @(TmblasPocket.active pock)
+              (let [vc (TmblasPocket.vortex-cloud pock)
+                    n0 (MlasVortexCloud.count vc)]
+                (when (> n0 0)
+                  (do
+                    (MlasVortexCloud.step-rk2! vc dt)
+                    (set! tot (+ tot (MlasVortexCloud.count vc)))))))))
+        tot)))
+
+  (defn total-vortex-particles [world]
+    (let [pocks (TmblasWorld.pockets world)
+          np    (Array.length pocks)
+          tot   0]
+      (do
+        (for [i 0 np]
+          (let [pock (Array.unsafe-nth pocks i)]
+            (when @(TmblasPocket.active pock)
+              (set! tot (+ tot (MlasVortexCloud.count (TmblasPocket.vortex-cloud pock)))))))
+        tot)))
 
   ;; Recursively shift & rotate a nested pocket (and any sub-pockets inside it!) when its macro host moves!
   (defn- cascade-host-shift! [world child-pid old-host-wpos new-host-wpos delta-wrot]
@@ -243,8 +331,32 @@
                     (Array.aset! &order b ia)))))))
         order)))
 
+  ;; Collect all local sources + rescaled child-pocket `M2M` root multipoles inside `pocket-id`
+  (defn- collect-pocket-total-sources [world pocket-id]
+    (let [pock    (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
+          kids    @(TmblasPocket.children pock)
+          p-anc   @(TmblasPocket.anchor   pock)
+          p-scl   @(TmblasPocket.scale    pock)
+          p-irot  @(TmblasPocket.inv-rot  pock)
+          all-src @(TmblasPocket.local-sources pock)]
+      (do
+        (for [k 0 (Array.length &kids)]
+          (let [cid @(Array.unsafe-nth &kids k)
+                cp  (Array.unsafe-nth (TmblasWorld.pockets world) cid)]
+            (when @(TmblasPocket.active cp)
+              (let [rel-w   (InfinitePos.rebase-delta (TmblasPocket.anchor cp) &p-anc &p-scl)
+                    pos-in  (Quaternion.rotate &p-irot &rel-w)
+                    s-ratio (InfiniteScale.ratio-f64 (TmblasPocket.scale cp) &p-scl)
+                    rel-rot (Quaternion.mul &p-irot (TmblasPocket.rot cp))
+                    cmom    (MlasMoment.rescale-to-parent
+                              (TmblasPocket.root-moment cp)
+                              &pos-in &rel-rot s-ratio
+                              (+ CTMBLAS_CHILD_OWNER_BASE cid))]
+                (Array.push-back! &all-src cmom)))))
+        all-src)))
+
   ;; Full Bidirectional Multiscale Field Renormalization Pass!
-  ;;   0. Refreshes every pocket's `local-sources` from current `TlasEntry` poses (`0` moving ghosts!).
+  ;;   0. Refreshes every pocket's `local-sources` from current `TlasEntry` poses, `HashDag64`s & `MlasVortexCloud`s!
   ;;   1. Bottom-Up (`M2M` Finest -> Coarsest): Homogenizes local sources + rescaled child-pocket roots.
   ;;   2. Top-Down (`M2L` Coarsest -> Finest): Cascades `MlasLocalTaylor` (`g, E, B, u, I_rad, 3x3 H_tidal`).
   (defn propagate-fields! [world]
@@ -262,30 +374,12 @@
         ;; Pass 1: Bottom-Up `M2M` (Finest -> Coarsest)
         (for [idx 0 m]
           (let [pid     @(Array.unsafe-nth &order idx)
-                kids    @(TmblasPocket.children (Array.unsafe-nth (TmblasWorld.pockets world) pid))
-                p-anc   @(TmblasPocket.anchor   (Array.unsafe-nth (TmblasWorld.pockets world) pid))
-                p-scl   @(TmblasPocket.scale    (Array.unsafe-nth (TmblasWorld.pockets world) pid))
-                p-irot  @(TmblasPocket.inv-rot  (Array.unsafe-nth (TmblasWorld.pockets world) pid))
-                all-src @(TmblasPocket.local-sources (Array.unsafe-nth (TmblasWorld.pockets world) pid))]
+                all-src (collect-pocket-total-sources world pid)
+                pock    (Array.unsafe-nth (TmblasWorld.pockets world) pid)]
             (do
-              (for [k 0 (Array.length &kids)]
-                (let [cid @(Array.unsafe-nth &kids k)
-                      cp  (Array.unsafe-nth (TmblasWorld.pockets world) cid)]
-                  (when @(TmblasPocket.active cp)
-                    (let [rel-w   (InfinitePos.rebase-delta (TmblasPocket.anchor cp) &p-anc &p-scl)
-                          pos-in  (Quaternion.rotate &p-irot &rel-w)
-                          s-ratio (InfiniteScale.ratio-f64 (TmblasPocket.scale cp) &p-scl)
-                          rel-rot (Quaternion.mul &p-irot (TmblasPocket.rot cp))
-                          cmom    (MlasMoment.rescale-to-parent
-                                    (TmblasPocket.root-moment cp)
-                                    &pos-in &rel-rot s-ratio
-                                    (+ CTMBLAS_CHILD_OWNER_BASE cid))]
-                      (Array.push-back! &all-src cmom)))))
-              (let [pock (Array.unsafe-nth (TmblasWorld.pockets world) pid)]
-                (do
-                  (ignore (MlasTree.build! (TmblasPocket.mlas pock) &all-src 10))
-                  (let [rm (MlasTree.root-moment (TmblasPocket.mlas pock))]
-                    (TmblasPocket.set-root-moment! pock rm)))))))
+              (ignore (MlasTree.build! (TmblasPocket.mlas pock) &all-src 10))
+              (let [rm (MlasTree.root-moment (TmblasPocket.mlas pock))]
+                (TmblasPocket.set-root-moment! pock rm)))))
 
         ;; Pass 2: Top-Down `M2L` (Coarsest -> Finest)
         (for [ridx 0 m]
@@ -303,7 +397,6 @@
                     pos-in  (world-pos->pocket-local par &c-anc)
                     s-ratio (InfiniteScale.ratio-f64 &c-scl (TmblasPocket.scale par))
                     rel-rot (Quaternion.mul (TmblasPocket.inv-rot par) &c-rot)
-                    ;; Exclude BOTH this child pocket's M2M proxy AND its host instance's self-bricks!
                     host-id @(TmblasPocket.host-inst-id (Array.unsafe-nth (TmblasWorld.pockets world) pid))
                     m2l-par (MlasTree.eval-local-taylor-excluding2
                               (TmblasPocket.mlas par) &pos-in th gc kec eps
@@ -314,6 +407,40 @@
                 (TmblasPocket.set-ambient-field!
                   (Array.unsafe-nth (TmblasWorld.pockets world) pid)
                   c-amb))))))))
+
+  ;; Dehnen Dual-Tree `O(N)` `MlasFmm` All-Sources Pocket Field Solver!
+  ;; Solves every source in `pocket-id` simultaneously in `O(N)` with `uint64_t owner_bloom` self-exclusion
+  ;; AND folds in the top-down macro `M2L` `ambient-field` (`3x3` Tidal Hessian + `E, B, u, irradiance`)!
+  (defn solve-pocket-fmm [world pocket-id leaf-cap]
+    (let [all-src (collect-pocket-total-sources world pocket-id)
+          n       (Array.length &all-src)
+          fmm-ev  (MlasFmm.solve-all
+                    &all-src
+                    (if (> leaf-cap 4) leaf-cap 24)
+                    @(TmblasWorld.bh-theta world)
+                    @(TmblasWorld.g-const world)
+                    @(TmblasWorld.ke-const world)
+                    @(TmblasWorld.eps-soft world)
+                    true)
+          pock    (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
+          amb     (TmblasPocket.ambient-field pock)
+          out     (the (Array MlasFieldEval) [])]
+      (do
+        (for [i 0 n]
+          (let [loc  (Array.unsafe-nth &fmm-ev i)
+                pt   (MlasMoment.center (Array.unsafe-nth &all-src i))
+                g-am (MlasLocalTaylor.eval-grav-at amb &pt)]
+            (Array.push-back! &out
+              (MlasFieldEval.init
+                (+ @(MlasFieldEval.phi-grav loc) @(MlasLocalTaylor.phi-grav amb))
+                (Vector3.add (MlasFieldEval.grav loc) &g-am)
+                @(MlasFieldEval.phi-elec loc)
+                (Vector3.add (MlasFieldEval.elec loc)        (MlasLocalTaylor.elec amb))
+                (Vector3.add (MlasFieldEval.mag loc)         (MlasLocalTaylor.mag amb))
+                (Vector3.add (MlasFieldEval.vel-induced loc) (MlasLocalTaylor.vel-induced amb))
+                (+ @(MlasFieldEval.irradiance loc) @(MlasLocalTaylor.irradiance amb))
+                @(MlasFieldEval.visited-nodes loc)))))
+        out)))
 
   ;; Evaluate combined Macro-Ambient (`M2L` + `3x3` Tidal Hessian) + Local-Pocket (`MLAS` Barnes-Hut)
   ;; field at `local-pt` inside `pocket-id`, excluding `skip-owner` AND any child pocket riding inside
@@ -352,7 +479,6 @@
     (eval-total-field-excluding world pocket-id local-pt -1))
 
   ;; Equivalence-Principle Free-Fall Net Gravity `(g_total - host_accel)` inside a co-moving pocket!
-  ;; Cancels external monopole `g_0` to `(0,0,0)` at the free-falling host CoM while preserving `H_M2L * r`!
   (defn eval-freefall-grav [world pocket-id local-pt skip-owner]
     (let [pock (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
           fev  (eval-total-field-excluding world pocket-id local-pt skip-owner)]
@@ -371,8 +497,6 @@
         out)))
 
   ;; Register a `HashDag64` (including `16-byte` cyclic infinite fractals!) inside `pocket-id`!
-  ;; Encodes `(CTMBLAS_HASHDAG_TAG | (max_depth << 24) | root_id)` into `TlasEntry.blas-id` so GPU `CWBVH8`
-  ;; traversal dispatches `cblas_raycast_hashdag_cone` (`1-CLZ` cone-LOD) seamlessly!
   (defn add-hashdag-instance! [world pocket-id local-pos local-rot local-extent dag layer-mask entity-id]
     (let [pock  (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
           gdim  (HashDag64.dim dag)
@@ -381,12 +505,50 @@
       (TlasIndex.add! (TmblasPocket.tlas pock)
                       local-pos local-rot vsize gdim btag layer-mask entity-id)))
 
+  ;; Register a `HashDag64` instance AND extract memoized `O(unique_nodes * max_depth)` `l <= 2` multipoles
+  ;; so `16-byte` cyclic/CoW fractals participate directly in `MLAS` / `MlasFmm` gravity, quadrupoles & lighting!
+  (defn add-hashdag-instance-with-moments! [world pocket-id local-pos local-rot local-extent
+                                            dag dag-pool full-solid-mass full-solid-charge full-solid-lum
+                                            emit-steps layer-mask entity-id]
+    (let [inst-id (add-hashdag-instance! world pocket-id local-pos local-rot local-extent dag layer-mask entity-id)
+          pock    (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
+          umoms   (extract-unit-dag-moments dag dag-pool full-solid-mass full-solid-charge full-solid-lum emit-steps inst-id)]
+      (do
+        (when (> (Array.length &umoms) 0)
+          (Array.push-back! (TmblasPocket.dag-sources pock)
+            (TmblasDagSource.init inst-id full-solid-mass full-solid-charge full-solid-lum emit-steps umoms)))
+        (sync-pocket-local-sources! pock)
+        inst-id)))
+
   ;; Update a `HashDag64` instance's encoded `blas-id` in-place after Copy-on-Write (`CoW`) carving/stamping!
   (defn update-hashdag-instance! [world pocket-id inst-id dag]
     (let [pock (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
           ents (TlasIndex.entries (TmblasPocket.tlas pock))]
       (when (and (>= inst-id 0) (< inst-id (Array.length ents)))
         (TlasEntry.set-blas-id! (Array.unsafe-nth ents inst-id) (encode-hashdag-blas-id dag)))))
+
+  ;; Update a `HashDag64` instance's `blas-id` AND recompute its memoized multipoles after CoW sculpting!
+  (defn refresh-hashdag-moments! [world pocket-id inst-id dag dag-pool]
+    (let [pock (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
+          dsrc (TmblasPocket.dag-sources pock)
+          hit? false]
+      (do
+        (update-hashdag-instance! world pocket-id inst-id dag)
+        (for [i 0 (Array.length dsrc)]
+          (let [ds (Array.unsafe-nth dsrc i)]
+            (when (= @(TmblasDagSource.inst-id ds) inst-id)
+              (let [um (extract-unit-dag-moments
+                         dag dag-pool
+                         @(TmblasDagSource.full-solid-mass ds)
+                         @(TmblasDagSource.full-solid-charge ds)
+                         @(TmblasDagSource.full-solid-lum ds)
+                         @(TmblasDagSource.emit-steps ds)
+                         inst-id)]
+                (do
+                  (TmblasDagSource.set-unit-moments! ds um)
+                  (set! hit? true))))))
+        (when hit?
+          (sync-pocket-local-sources! pock)))))
 
   ;; Pack all visible `TlasEntry` instances across all active scale pockets within `[min-oct .. max-oct]`
   ;; of `(cam-pos, cam-scale)` into a SINGLE camera-rebased `f32` `TlasInstanceGPU` array (`16 floats`/inst)!
@@ -411,31 +573,33 @@
                         wirot     (Quaternion.conjugate &wrot)
                         vs-cam    (* @(TlasEntry.voxel-size e) s-rat)
                         hext-cam  (* @(TlasEntry.half-ext e) s-rat)]
-                    (do
-                      (Array.push-back! out-floats (Double.to-float @(Vector3.x &rel-cam)))
-                      (Array.push-back! out-floats (Double.to-float @(Vector3.y &rel-cam)))
-                      (Array.push-back! out-floats (Double.to-float @(Vector3.z &rel-cam)))
-                      (Array.push-back! out-floats (Double.to-float vs-cam))
+                    (when (and (>= hext-cam 0.000001)
+                               (and (<= hext-cam 100000000.0)
+                                    (<= (- (Vector3.mag &rel-cam) (* hext-cam 1.85)) 2500000.0)))
+                      (do
+                        (Array.push-back! out-floats (Double.to-float @(Vector3.x &rel-cam)))
+                        (Array.push-back! out-floats (Double.to-float @(Vector3.y &rel-cam)))
+                        (Array.push-back! out-floats (Double.to-float @(Vector3.z &rel-cam)))
+                        (Array.push-back! out-floats (Double.to-float vs-cam))
 
-                      (Array.push-back! out-floats (Double.to-float @(Quaternion.x &wrot)))
-                      (Array.push-back! out-floats (Double.to-float @(Quaternion.y &wrot)))
-                      (Array.push-back! out-floats (Double.to-float @(Quaternion.z &wrot)))
-                      (Array.push-back! out-floats (Double.to-float @(Quaternion.w &wrot)))
+                        (Array.push-back! out-floats (Double.to-float @(Quaternion.x &wrot)))
+                        (Array.push-back! out-floats (Double.to-float @(Quaternion.y &wrot)))
+                        (Array.push-back! out-floats (Double.to-float @(Quaternion.z &wrot)))
+                        (Array.push-back! out-floats (Double.to-float @(Quaternion.w &wrot)))
 
-                      (Array.push-back! out-floats (Double.to-float @(Quaternion.x &wirot)))
-                      (Array.push-back! out-floats (Double.to-float @(Quaternion.y &wirot)))
-                      (Array.push-back! out-floats (Double.to-float @(Quaternion.z &wirot)))
-                      (Array.push-back! out-floats (Double.to-float @(Quaternion.w &wirot)))
+                        (Array.push-back! out-floats (Double.to-float @(Quaternion.x &wirot)))
+                        (Array.push-back! out-floats (Double.to-float @(Quaternion.y &wirot)))
+                        (Array.push-back! out-floats (Double.to-float @(Quaternion.z &wirot)))
+                        (Array.push-back! out-floats (Double.to-float @(Quaternion.w &wirot)))
 
-                      (Array.push-back! out-floats (Double.to-float (Double.from-int @(TlasEntry.grid-dim e))))
-                      (Array.push-back! out-floats (ctlas-u32-as-f32 @(TlasEntry.blas-id e)))
-                      (Array.push-back! out-floats (ctlas-u32-as-f32 @(TlasEntry.layer-mask e)))
-                      (Array.push-back! out-floats (Double.to-float hext-cam))
-                      (set! cnt (+ cnt 1)))))))))
+                        (Array.push-back! out-floats (Double.to-float (Double.from-int @(TlasEntry.grid-dim e))))
+                        (Array.push-back! out-floats (ctlas-u32-as-f32 @(TlasEntry.blas-id e)))
+                        (Array.push-back! out-floats (ctlas-u32-as-f32 @(TlasEntry.layer-mask e)))
+                        (Array.push-back! out-floats (Double.to-float hext-cam))
+                        (set! cnt (+ cnt 1))))))))))
         cnt)))
 
   ;; Pack camera-rebased `TlasInstanceGPU`s AND build + pack a unified cross-pocket `80-byte` `CWBVH8`
-  ;; (`out-bvh-words`: `20 * node_count` `Uint32`s, `out-bvh-prims`: `prim_count` `Uint32`s) for GPU upload!
   (defn pack-camera-cwbvh8-gpu! [world cam-pos cam-scale min-oct max-oct layer-mask
                                  out-inst-floats bvh8-io out-bvh-words out-bvh-prims]
     (let [n-inst (pack-camera-tlas-gpu! world cam-pos cam-scale min-oct max-oct layer-mask out-inst-floats)
@@ -457,7 +621,6 @@
         n-inst)))
 
   ;; Cross-Octave Multiscale Raycaster (`InfinitePos -> Visible Pockets -> TLAS BVH -> PyramidBlas64`!)
-  ;; Returns closest voxel hit across all visible scale pockets with exact `InfinitePos` hit coordinate!
   (defn raycast-pyramids [world blas-array ring-pool ray-origin ray-dir-world ray-scale max-dist-ray
                           min-oct max-oct layer-mask]
     (let [vis   (active-pockets-in-window world ray-scale min-oct max-oct)

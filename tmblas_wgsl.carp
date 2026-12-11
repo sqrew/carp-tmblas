@@ -1,10 +1,12 @@
 ;; =============================================================================
 ;; carp-tmblas / tmblas_wgsl.carp
-;; Unified Dawn/Tint-Strict WGSL Multiscale World Header Composing:
+;; Unified Dawn/Tint/Naga-Strict WGSL Multiscale World & PDE Header Composing:
 ;;   - `InfiniteCoordsWGSL` (Shepard morphing scale bands)
-;;   - `TlasWGSL`           (Camera-rebased multi-scale instance transforms)
-;;   - `MlasWGSL`           (Stackless Barnes-Hut + `M2L` tidal Taylor fields)
-;;   - `BlasWGSL`           (`64-tree` bitmask & `FOLD_BIT` ray/brick primitives)
+;;   - `TlasWGSL`           (Camera-rebased multi-scale instance transforms & `CWBVH8`)
+;;   - `MlasWGSL`           (Stackless Barnes-Hut + `O(1)` 3D `MlasLocalTaylorGPU` grid)
+;;   - `BlasWGSL`           (`64-tree` bitmask, `HashDag64` cone-LOD & `FOLD_BIT`)
+;;   - `SdfWosWGSL`         (`BaseSDF (+) SparseDeltaBlas` & GPU Walk-on-Spheres PDE)
+;;   - `WavePdeWGSL`        (`AwakeBrick64` `1-u32` Wave CA & 3D Multigrid V-Cycle)
 ;; =============================================================================
 
 (defmodule TmblasWGSL
@@ -61,5 +63,14 @@
     (String.concat &[
       (TlasWGSL.cwbvh8-traversal-wgsl cwbvh-nodes-var cwbvh-prims-var)
       (BlasWGSL.cone-lod-and-hashdag-wgsl dag-nodes-var dag-children-var)
+    ]))
+
+  ;; Composes `O(1)` 3D `MlasLocalTaylorGPU` Grid Lookup + `BaseSDF (+) SparseDeltaBlas` + GPU Walk-on-Spheres!
+  (defn taylor-grid-and-wos-wgsl [taylor-grid-var delta-dir-var delta-hdr-var delta-pool-var
+                                  sdf-fn-name bc-fn-name src-fn-name]
+    (String.concat &[
+      (MlasWGSL.taylor-grid-wgsl taylor-grid-var)
+      (SdfWosWGSL.delta-overlay-wgsl delta-dir-var delta-hdr-var delta-pool-var)
+      (SdfWosWGSL.solver-wgsl sdf-fn-name bc-fn-name src-fn-name)
     ]))
 )
