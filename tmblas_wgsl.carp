@@ -10,23 +10,33 @@
 ;; =============================================================================
 
 (defmodule TmblasWGSL
+  ;; 31-Bit TLAS Instance HashDAG Tag Codec (`bit 30 = tag`, `bits 24..29 = max_depth`, `bits 0..23 = root_id`)
+  (defn hashdag-tag-wgsl []
+    (String.copy "
+// --- carp-tmblas: 31-Bit TLAS Instance HashDAG Tag Codec ---
+const CTMBLAS_HASHDAG_TAG: u32 = 0x40000000u;
+
+fn ctmblas_is_hashdag_id(bid: u32) -> bool {
+    return (bid & CTMBLAS_HASHDAG_TAG) != 0u;
+}
+
+fn ctmblas_hashdag_depth(bid: u32) -> u32 {
+    return (bid >> 24u) & 0x3Fu;
+}
+
+fn ctmblas_hashdag_root(bid: u32) -> u32 {
+    return bid & 0x00FFFFFFu;
+}
+"))
+
   (defn unified-multiscale-wgsl [num-shepard-bands period-bits mlas-array-var]
     (String.concat &[
       (BlasWGSL.common-bitmask-wgsl)
       (TlasWGSL.instance-transforms-wgsl)
       (InfiniteCoordsWGSL.scale-window-wgsl num-shepard-bands period-bits)
       (MlasWGSL.barnes-hut-wgsl mlas-array-var)
+      (hashdag-tag-wgsl)
       @"\n// --- carp-tmblas: Unified Macro-M2L + Local-MLAS + Shepard Fractal Field ---\n"
-      @"const CTMBLAS_HASHDAG_TAG: u32 = 0x40000000u;\n\n"
-      @"fn ctmblas_is_hashdag_id(bid: u32) -> bool {\n"
-      @"    return (bid & CTMBLAS_HASHDAG_TAG) != 0u;\n"
-      @"}\n\n"
-      @"fn ctmblas_hashdag_depth(bid: u32) -> u32 {\n"
-      @"    return (bid >> 24u) & 0x3Fu;\n"
-      @"}\n\n"
-      @"fn ctmblas_hashdag_root(bid: u32) -> u32 {\n"
-      @"    return bid & 0x00FFFFFFu;\n"
-      @"}\n\n"
       @"fn ctmblas_eval_total_field_excluding(\n"
       @"    local_pt: vec3<f32>,\n"
       @"    amb: MlasLocalTaylorGPU,\n"

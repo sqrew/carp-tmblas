@@ -8,15 +8,13 @@
 ;;   - `carp-mlas`     (`MlasTree`, Dehnen Dual-Tree `MlasFmm`, & 3D `MlasVortexCloud`)
 ;;   - `carp-blas`     (`PyramidBlas64` / `TreeBlas64` / `HashDag64` voxel bricks)
 ;;   - `carp-sdf-blas` (`SdfDeltaBlas` `BaseSDF (+) SparseDeltaBlas` & `SdfWos` PDE)
-;;   - `carp-wave-pde` (`WaveSparseCA` `1-u32` `AwakeBrick64` & `WaveMultigrid` V-Cycle)
-;;   - `carp-lbm`      (`SparseLbm64` folded-brick `D3Q19` & `LbmCoupler`)
+;;   - `carp-pde`      (`PdeGrid` `AwakeBrick64` + `FOLD_BIT`, `defpde` C99/WGSL, `PdeCoupling`, `PdeMultiscale`, `PdeParcelGrid`)
 ;; =============================================================================
 
 (load-once "../carp-tlas/carp-tlas.carp")
 (load-once "../carp-mlas/carp-mlas.carp")
 (load-once "../carp-sdf-blas/carp-sdf-blas.carp")
-(load-once "../carp-wave-pde/carp-wave-pde.carp")
-(load-once "../carp-lbm/carp-lbm.carp")
+(load-once "../carp-pde/carp-pde.carp")
 
 (use Double)
 (use Vector3)

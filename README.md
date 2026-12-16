@@ -1,6 +1,6 @@
 # carp-tmblas
 
-Unified Infinite-Scale `TLAS + MLAS + BLAS + PDE` Multiscale Acceleration Hierarchy (`TMBLAS`) combining `carp-coords` (`InfinitePos`, `InfiniteScale`, `ScaleWindow`), `carp-tlas` (`TlasIndex`, `Cwbvh8`), `carp-mlas` (`MlasTree`, Dehnen Dual-Tree `MlasFmm`, `MlasVortexCloud`), `carp-blas` (`PyramidBlas64`, `TreeBlas64`, `HashDag64`), `carp-sdf-blas` (`SdfDeltaBlas`, `SdfWos`), `carp-wave-pde` (`WaveSparseCA`, `WaveMultigrid`), and `carp-lbm` (`SparseLbm64`):
+Unified Infinite-Scale `TLAS + MLAS + BLAS + PDE` Multiscale Acceleration Hierarchy (`TMBLAS`) combining `carp-coords` (`InfinitePos`, `InfiniteScale`, `ScaleWindow`), `carp-tlas` (`TlasIndex`, `Cwbvh8`), `carp-mlas` (`MlasTree`, Dehnen Dual-Tree `MlasFmm`, `MlasVortexCloud`), `carp-blas` (`PyramidBlas64`, `TreeBlas64`, `HashDag64`), `carp-sdf-blas` (`SdfDeltaBlas`, `SdfWos`), and `carp-pde` (`PdeGrid`, `defpde`, `PdeCoupling`, `PdeMultiscale`, `PdeParcelGrid`):
 
 - **`tmblas_pocket.carp` & `tmblas_hierarchy.carp` (`TmblasPocket`, `TmblasWorld`, `TmblasMultiscaleHit`)**:
   - **Bidirectional Cross-Octave Renormalization (`propagate-fields!`)** & **Dehnen Dual-Tree $O(N)$ Pocket Solver (`solve-pocket-fmm`)**:

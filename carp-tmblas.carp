@@ -3,7 +3,8 @@
 ;; Unified Infinite-Scale `TLAS + MLAS + BLAS + PDE` Multiscale Acceleration Hierarchy
 ;; =============================================================================
 
-(load "tmblas_pocket.carp")
-(load "tmblas_hierarchy.carp")
-(load "tmblas_pde.carp")
-(load "tmblas_wgsl.carp")
+(load-once "tmblas_pocket.carp")
+(load-once "tmblas_hierarchy.carp")
+(load-once "tmblas_plugs.carp")
+(load-once "tmblas_pde.carp")
+(load-once "tmblas_wgsl.carp")

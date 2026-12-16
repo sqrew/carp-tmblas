@@ -1,0 +1,296 @@
+;; =============================================================================
+;; carp-tmblas / tmblas_plugs.carp
+;; Cascading `16x`-per-Hop Telescoping `PyramidBlas64` Pocket Plugs:
+;;   - Smooth `C^0/C^1` dual-cell trilinear `sdf_q8` child baking with `0.35`-voxel
+;;     collar skirt tuck (`0` moat, `0` step seam, automatic `FOLD_BIT` interiors!)
+;;   - Lossless `2x2x2` parent punch & LRU eviction restore (`0` voxel loss!)
+;;   - Multi-hop ancestor root resolution & topological rigid 6-DOF pose sync (`0` slip!)
+;; =============================================================================
+
+(load-once "tmblas_pocket.carp")
+(relative-include "tmblas_plugs.h")
+
+(use Double)
+(use Vector3)
+(use Quaternion)
+
+(deftemplate ctmblas-bake-plug-brick-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int Int Int Int Int Int Int Int (Ptr Uint32) (Ptr Uint32)] Int)
+  "int $NAME(uint32_t* pdir, uint32_t* phdr, uint32_t* pool, int pdim, int pbdim,
+             int px0, int py0, int pz0, int dbx, int dby, int dbz,
+             uint32_t* out_info5, uint32_t* out_words64)"
+  "$DECL { return ctmblas_bake_plug_brick(pdir, phdr, pool, pdim, pbdim, px0, py0, pz0, dbx, dby, dbz, out_info5, out_words64); }")
+
+(deftype TelescopingPlug [
+  pocket-id   Int
+  plug-iid    Int               ;; `TlasEntry` `inst-id` of this `64^3` `16x`-finer Pocket Plug
+  plug-bid    Int               ;; `PyramidBlas64` `blas-id` of this Pocket Plug
+  parent-iid  Int               ;; Parent `TlasEntry` `inst-id` (root body or parent `TelescopingPlug`!)
+  px0         Int               ;; Punched `2x2x2` anchor X (`0..62`) in parent `PyramidBlas64`
+  py0         Int               ;; Punched `2x2x2` anchor Y (`0..62`) in parent `PyramidBlas64`
+  pz0         Int               ;; Punched `2x2x2` anchor Z (`0..62`) in parent `PyramidBlas64`
+  rel-pos     (Vector3 Double)  ;; Plug geometric center offset in parent BLAS-local coordinates
+  plug-vs     Double            ;; `par_vs * 0.0625` (`16x` finer per telescoping hop!)
+  saved-words (Array Uint32)    ;; `8` original 32-bit voxel words of parent `[px0..px0+1]^3`
+  saved-solid Int               ;; `8`-bit bitmask of original solid flags (`<= 0` SDF) for lossless LRU eviction
+  last-touch  Int               ;; Monotonic LRU touch tick
+])
+
+(defmodule TmblasPlugs
+  (defn find-idx [plugs pid iid]
+    (let [res -1]
+      (do
+        (for [i 0 (Array.length plugs)]
+          (when (< res 0)
+            (let [plg (Array.unsafe-nth plugs i)]
+              (when (and (= @(TelescopingPlug.pocket-id plg) pid)
+                         (= @(TelescopingPlug.plug-iid plg) iid))
+                (set! res i)))))
+        res)))
+
+  (defn is-plug? [plugs pid iid]
+    (>= (find-idx plugs pid iid) 0))
+
+  (defn has-children? [plugs pid iid]
+    (let [has? false]
+      (do
+        (for [i 0 (Array.length plugs)]
+          (when (not has?)
+            (let [plg (Array.unsafe-nth plugs i)]
+              (when (and (= @(TelescopingPlug.pocket-id plg) pid)
+                         (= @(TelescopingPlug.parent-iid plg) iid))
+                (set! has? true)))))
+        has?)))
+
+  ;; Walk `parent-iid` up any multi-hop `TelescopingPlug` chain to the root rigid instance!
+  (defn resolve-root-inst [plugs pid iid]
+    (let [cur  iid
+          hops 0
+          go?  true]
+      (do
+        (while (and go? (< hops 12))
+          (let [pi (find-idx plugs pid cur)]
+            (if (< pi 0)
+              (set! go? false)
+              (do
+                (set! cur @(TelescopingPlug.parent-iid (Array.unsafe-nth plugs pi)))
+                (set! hops (+ hops 1))))))
+        cur)))
+
+  ;; Stamp `touch-tick` onto `(pid, iid)` and all of its `TelescopingPlug` ancestors!
+  (defn touch-ancestors! [plugs pid iid touch-tick]
+    (let [cur  iid
+          hops 0
+          go?  true]
+      (while (and go? (< hops 12))
+        (let [pi (find-idx plugs pid cur)]
+          (if (< pi 0)
+            (set! go? false)
+            (let [plg (Array.unsafe-nth plugs pi)]
+              (do
+                (TelescopingPlug.set-last-touch! plg touch-tick)
+                (set! cur @(TelescopingPlug.parent-iid plg))
+                (set! hops (+ hops 1)))))))))
+
+  ;; Co-move & co-rotate all `TelescopingPlug`s in topological order (`parent -> child`) with `0.0` slip!
+  (defn sync-poses! [world plugs]
+    (let [np    (Array.length plugs)
+          pocks (TmblasWorld.pockets world)]
+      (for [i 0 np]
+        (let [plg  (Array.unsafe-nth plugs i)
+              pid  @(TelescopingPlug.pocket-id plg)
+              piid @(TelescopingPlug.plug-iid plg)
+              pari @(TelescopingPlug.parent-iid plg)
+              pvs  @(TelescopingPlug.plug-vs plg)]
+          (when (and (>= pid 0) (< pid (Array.length pocks)))
+            (let [tlas (TmblasPocket.tlas (Array.unsafe-nth pocks pid))
+                  ents (TlasIndex.entries tlas)
+                  ne   (Array.length ents)]
+              (when (and (>= pari 0) (and (< pari ne) (and (>= piid 0) (< piid ne))))
+                (let [pent @(Array.unsafe-nth ents pari)]
+                  (when (and @(TlasEntry.active &pent) @(TlasEntry.active (Array.unsafe-nth ents piid)))
+                    (let [ppos (TlasEntry.pos &pent)
+                          prot (TlasEntry.rot &pent)
+                          off  (Quaternion.rotate prot (TelescopingPlug.rel-pos plg))
+                          npos (Vector3.add ppos &off)]
+                      (TlasIndex.update-pose! tlas piid &npos prot pvs)))))))))))
+
+  ;; Return index of the least-recently-touched leaf `TelescopingPlug` (having no child plugs), or `-1`
+  (defn pick-lru-leaf [plugs]
+    (let [np        (Array.length plugs)
+          best-idx  -1
+          best-tick 2147483647]
+      (do
+        (for [i 0 np]
+          (let [plg  (Array.unsafe-nth plugs i)
+                ppid @(TelescopingPlug.pocket-id plg)
+                piid @(TelescopingPlug.plug-iid plg)
+                lt   @(TelescopingPlug.last-touch plg)]
+            (when (and (not (has-children? plugs ppid piid)) (< lt best-tick))
+              (do
+                (set! best-tick lt)
+                (set! best-idx i)))))
+        best-idx)))
+
+  ;; Find an existing child plug on `(pid, parent-iid)` whose `[px0 - 0.35 .. px0 + 2.35]^3` region covers `(hvx, hvy, hvz)`
+  (defn find-reusable-child [plugs pid parent-iid hvx hvy hvz]
+    (let [reuse-iid -1]
+      (do
+        (for [pi 0 (Array.length plugs)]
+          (when (< reuse-iid 0)
+            (let [plg (Array.unsafe-nth plugs pi)]
+              (when (and (= @(TelescopingPlug.pocket-id plg) pid)
+                         (= @(TelescopingPlug.parent-iid plg) parent-iid))
+                (let [fx0 (Double.from-int @(TelescopingPlug.px0 plg))
+                      fy0 (Double.from-int @(TelescopingPlug.py0 plg))
+                      fz0 (Double.from-int @(TelescopingPlug.pz0 plg))]
+                  (when (and (>= hvx (- fx0 0.35)) (and (<= hvx (+ fx0 2.35))
+                        (and (>= hvy (- fy0 0.35)) (and (<= hvy (+ fy0 2.35))
+                        (and (>= hvz (- fz0 0.35)) (<= hvz (+ fz0 2.35)))))))
+                    (set! reuse-iid @(TelescopingPlug.plug-iid plg))))))))
+        reuse-iid)))
+
+  ;; True iff `[px0..px0+1]^3` overlaps any existing sibling plug's `2x2x2` aperture on `(pid, parent-iid)`
+  (defn overlaps-sibling? [plugs pid parent-iid px0 py0 pz0]
+    (let [ov? false]
+      (do
+        (for [pi 0 (Array.length plugs)]
+          (when (not ov?)
+            (let [plg (Array.unsafe-nth plugs pi)]
+              (when (and (= @(TelescopingPlug.pocket-id plg) pid)
+                         (= @(TelescopingPlug.parent-iid plg) parent-iid))
+                (when (and (< (Int.abs (- px0 @(TelescopingPlug.px0 plg))) 2)
+                      (and (< (Int.abs (- py0 @(TelescopingPlug.py0 plg))) 2)
+                           (< (Int.abs (- pz0 @(TelescopingPlug.pz0 plg))) 2)))
+                  (set! ov? true))))))
+        ov?)))
+
+  ;; True iff a `64^3` plug island bounding box touches the outer collar margin (`<= 4` or `>= 59`)
+  (defn collar-anchored-bounds? [empty? min-x max-x min-y max-y min-z max-z]
+    (if empty?
+      false
+      (or (<= min-x 4)
+      (or (>= max-x 59)
+      (or (<= min-y 4)
+      (or (>= max-y 59)
+      (or (<= min-z 4)
+          (>= max-z 59))))))))
+
+  ;; Geometric center offset of a `64^3` child plug anchored at `[px0..px0+1]^3` inside a `64^3` parent BLAS!
+  (defn child-rel-pos [px0 py0 pz0 par-vs]
+    (Vector3.init
+      (* (- (Double.from-int px0) 31.0) par-vs)
+      (* (- (Double.from-int py0) 31.0) par-vs)
+      (* (- (Double.from-int pz0) 31.0) par-vs)))
+
+  ;; Bake a `64^3` `16x`-finer `PyramidBlas64` Pocket Plug from `par-blas` around `[px0..px0+1]^3`!
+  (defn bake-child-blas! [par-blas ring-pool px0 py0 pz0]
+    (let [dst     (PyramidBlas64.new ring-pool 64 1)
+          z       (Uint32.from-long 0l)
+          info5   (Array.replicate 5 &z)
+          words64 (Array.replicate 64 &z)
+          pdir    (cinterop-u32-arr-ptr (PyramidBlas64.dir par-blas))
+          phdr    (cinterop-u32-arr-ptr (PyramidBlas64.headers par-blas))
+          pcells  (RingPool.raw-ptr ring-pool)
+          pdim    @(PyramidBlas64.dim par-blas)
+          pbdim   @(PyramidBlas64.bdim par-blas)]
+      (do
+        (for [bz 0 16]
+          (for [by 0 16]
+            (for [bx 0 16]
+              (let [mode (ctmblas-bake-plug-brick-c
+                           pdir phdr pcells pdim pbdim
+                           px0 py0 pz0 bx by bz
+                           (cinterop-u32-arr-ptr &info5)
+                           (cinterop-u32-arr-ptr &words64))]
+                (when (> mode 0)
+                  (if (= mode 2)
+                    (PyramidBlas64.set-folded-brick! &dst ring-pool bx by bz @(Array.unsafe-nth &info5 4))
+                    (let [pid (PyramidBlas64.ensure-unfolded-brick! &dst ring-pool bx by bz true)]
+                      (when (> pid 0)
+                        (let [hb (* pid 8)]
+                          (do
+                            (Array.aset! (PyramidBlas64.headers &dst) (+ hb 0) @(Array.unsafe-nth &info5 0))
+                            (Array.aset! (PyramidBlas64.headers &dst) (+ hb 1) @(Array.unsafe-nth &info5 1))
+                            (Array.aset! (PyramidBlas64.headers &dst) (+ hb 2) @(Array.unsafe-nth &info5 2))
+                            (Array.aset! (PyramidBlas64.headers &dst) (+ hb 3) @(Array.unsafe-nth &info5 3))
+                            (Array.aset! (PyramidBlas64.headers &dst) (+ hb 4) z)
+                            (Array.aset! (PyramidBlas64.headers &dst) (+ hb 5) z)
+                            (cblas-write-pool-slot64-c pcells pid (cinterop-u32-arr-ptr &words64))))))))))))
+        dst)))
+
+  ;; Save the `8` original voxel words of `[px0..px0+1]^3` into `out-saved-words8` (length 8),
+  ;; punch `[px0..px0+1]^3` empty in `par-blas`, fold/free touched bricks, and return the `8`-bit `saved-solid` mask!
+  (defn punch-parent-2x2x2! [par-blas ring-pool px0 py0 pz0 out-saved-words8]
+    (let [bd   @(PyramidBlas64.bdim par-blas)
+          ssol 0]
+      (do
+        (for [dz 0 2]
+          (for [dy 0 2]
+            (for [dx 0 2]
+              (let [k   (+ dx (+ (* dy 2) (* dz 4)))
+                    vx  (+ px0 dx)
+                    vy  (+ py0 dy)
+                    vz  (+ pz0 dz)
+                    old (PyramidBlas64.get-u32 par-blas ring-pool vx vy vz)]
+                (do
+                  (when (< k (Array.length out-saved-words8))
+                    (Array.aset! out-saved-words8 k old))
+                  (when (BlasVoxel.inside-sdf? old)
+                    (set! ssol (Int.bit-or ssol (Int.bit-shift-left 1 k))))
+                  (ignore (PyramidBlas64.clear-u32! par-blas ring-pool vx vy vz)))))))
+        (ignore (PyramidBlas64.fold-or-free-box!
+                  par-blas ring-pool
+                  (/ px0 4) (min bd (+ (/ (+ px0 1) 4) 1))
+                  (/ py0 4) (min bd (+ (/ (+ py0 1) 4) 1))
+                  (/ pz0 4) (min bd (+ (/ (+ pz0 1) 4) 1))))
+        ssol)))
+
+  ;; Losslessly restore `[px0..px0+1]^3` in `par-blas` from `(saved-words8, saved-solid)` and refold touched bricks!
+  (defn restore-parent-2x2x2! [par-blas ring-pool px0 py0 pz0 saved-words8 saved-solid]
+    (let [bd @(PyramidBlas64.bdim par-blas)
+          z  (Uint32.from-long 0l)]
+      (do
+        (for [dz 0 2]
+          (for [dy 0 2]
+            (for [dx 0 2]
+              (let [k   (+ dx (+ (* dy 2) (* dz 4)))
+                    vx  (+ px0 dx)
+                    vy  (+ py0 dy)
+                    vz  (+ pz0 dz)
+                    w   (if (< k (Array.length saved-words8)) @(Array.unsafe-nth saved-words8 k) z)
+                    sol (/= (Int.bit-and saved-solid (Int.bit-shift-left 1 k)) 0)]
+                (if (Uint32.= w z)
+                  (ignore (PyramidBlas64.clear-u32! par-blas ring-pool vx vy vz))
+                  (PyramidBlas64.set-u32! par-blas ring-pool vx vy vz w sol false))))))
+        (ignore (PyramidBlas64.fold-or-free-box!
+                  par-blas ring-pool
+                  (/ px0 4) (min bd (+ (/ (+ px0 1) 4) 1))
+                  (/ py0 4) (min bd (+ (/ (+ py0 1) 4) 1))
+                  (/ pz0 4) (min bd (+ (/ (+ pz0 1) 4) 1)))))))
+
+  ;; Recursively co-scale any `TelescopingPlug` children (and multi-hop grandchildren!) anchored to `(pid, par-iid)` in lockstep!
+  (defn scale-children! [world plugs pid par-iid eff-s]
+    (let [nplg (Array.length plugs)]
+      (when (and (>= pid 0) (< pid (Array.length (TmblasWorld.pockets world))))
+        (for [pi 0 nplg]
+          (let [plg (Array.unsafe-nth plugs pi)]
+            (when (and (= @(TelescopingPlug.pocket-id plg) pid)
+                       (= @(TelescopingPlug.parent-iid plg) par-iid))
+              (let [piid @(TelescopingPlug.plug-iid plg)
+                    nrel (Vector3.mul (TelescopingPlug.rel-pos plg) eff-s)
+                    npvs (* @(TelescopingPlug.plug-vs plg) eff-s)
+                    pock (Array.unsafe-nth (TmblasWorld.pockets world) pid)
+                    ents (TlasIndex.entries (TmblasPocket.tlas pock))]
+                (do
+                  (TelescopingPlug.set-rel-pos! plg nrel)
+                  (TelescopingPlug.set-plug-vs! plg npvs)
+                  (when (and (>= par-iid 0) (and (< par-iid (Array.length ents))
+                             (and (>= piid 0) (< piid (Array.length ents)))))
+                    (let [pent  @(Array.unsafe-nth ents par-iid)
+                          ppos  @(TlasEntry.pos &pent)
+                          prot  @(TlasEntry.rot &pent)
+                          ngpos (Vector3.add &ppos &(Quaternion.rotate &prot (TelescopingPlug.rel-pos plg)))]
+                      (TlasIndex.update-pose! (TmblasPocket.tlas pock) piid &ngpos &prot npvs)))
+                  (scale-children! world plugs pid piid eff-s)))))))))
+)

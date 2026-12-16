@@ -73,15 +73,43 @@
             (Array.push-back! (TmblasPocket.children par) pid)))
         pid)))
 
+  ;; Extract exact `M2M`-homogenized `4x4x4` (`<= 64` `s1`-superbrick) quadrupole moments for a `PyramidBlas64`!
+  ;; Collapses up to `4,096` `4^3` leaf-brick moments into `<= 64` `16^3` superbrick `MlasMoment`s via exact
+  ;; parallel-axis `MlasMoment.combine`, cutting per-frame `sync-pocket-local-sources!` & `bake-gpu-taylor-grid!` cost ~35x!
   (defn- extract-unit-moments [blas vm vq vl solid-only? inst-id]
-    (let [umoms (the (Array MlasMoment) [])
+    (let [raw-m (the (Array MlasMoment) [])
           z3    (Vector3.init 0.0 0.0 0.0)
           q0    (Quaternion.identity)]
       (do
         (when (> (+ (Double.abs vm) (+ (Double.abs vq) (Double.abs vl))) 0.0)
           (ignore (MlasReducer.append-pyramid-moments!
-                    blas &z3 &q0 1.0 vm vq vl solid-only? inst-id &umoms)))
-        umoms)))
+                    blas &z3 &q0 1.0 vm vq vl solid-only? inst-id &raw-m)))
+        (if (<= (Array.length &raw-m) 64)
+          raw-m
+          (let [dm    (Double.from-int (max 16 @(PyramidBlas64.dim blas)))
+                half  (* 0.5 dm)
+                inv-s (/ 4.0 dm)
+                z-mom (MlasMoment.zero)
+                bins  (Array.replicate 64 &z-mom)
+                used  (Array.replicate 64 &false)
+                out   (the (Array MlasMoment) [])]
+            (do
+              (for [i 0 (Array.length &raw-m)]
+                (let [m   (Array.unsafe-nth &raw-m i)
+                      ctr (MlasMoment.center m)
+                      sx  (Int.clamp 0 3 (Double.to-int (Double.floor (* (+ @(Vector3.x &ctr) half) inv-s))))
+                      sy  (Int.clamp 0 3 (Double.to-int (Double.floor (* (+ @(Vector3.y &ctr) half) inv-s))))
+                      sz  (Int.clamp 0 3 (Double.to-int (Double.floor (* (+ @(Vector3.z &ctr) half) inv-s))))
+                      idx (+ (* (+ (* sz 4) sy) 4) sx)]
+                  (if @(Array.unsafe-nth &used idx)
+                    (Array.aset! &bins idx (MlasMoment.combine (Array.unsafe-nth &bins idx) m))
+                    (do
+                      (Array.aset! &bins idx @m)
+                      (Array.aset! &used idx true)))))
+              (for [b 0 64]
+                (when @(Array.unsafe-nth &used b)
+                  (Array.push-back! &out @(Array.unsafe-nth &bins b))))
+              out))))))
 
   (defn- extract-unit-dag-moments [dag dag-pool fm fq fl emit-steps inst-id]
     (let [umoms (the (Array MlasMoment) [])
@@ -616,7 +644,7 @@
               np   (Array.length pids)]
           (if (> np 0)
             (for [i 0 np]
-              (Array.push-back! out-bvh-prims (ctlas-i2u32 @(Array.unsafe-nth pids i))))
+              (Array.push-back! out-bvh-prims (cinterop-i2u @(Array.unsafe-nth pids i))))
             (Array.push-back! out-bvh-prims z32)))
         n-inst)))
 
@@ -661,4 +689,105 @@
                             @(TlasWorldHit.vz &phit)
                             @(TlasWorldHit.payload &phit)))))))))))
         best)))
+
+  ;; Count active `TlasEntry` instances across all `TmblasPocket`s in `world` referencing `PyramidBlas64` slot `bid`
+  (defn count-blas-users [world bid]
+    (let [pocks (TmblasWorld.pockets world)
+          np    (Array.length pocks)
+          cnt   0]
+      (do
+        (for [p 0 np]
+          (let [ents (TlasIndex.entries (TmblasPocket.tlas (Array.unsafe-nth pocks p)))]
+            (for [i 0 (Array.length ents)]
+              (let [e (Array.unsafe-nth ents i)]
+                (when (and @(TlasEntry.active e) (= @(TlasEntry.blas-id e) bid))
+                  (set! cnt (+ cnt 1)))))))
+        cnt)))
+
+  ;; Prune deactivated `TmblasInstSource` entries from `pock.inst-sources` after despawning instances
+  (defn prune-inactive-inst-sources! [pock]
+    (let [ents  (TlasIndex.entries (TmblasPocket.tlas pock))
+          ne    (Array.length ents)
+          isrcs (TmblasPocket.inst-sources pock)
+          kept  (the (Array TmblasInstSource) [])]
+      (do
+        (for [i 0 (Array.length isrcs)]
+          (let [src (Array.unsafe-nth isrcs i)
+                iid @(TmblasInstSource.inst-id src)]
+            (when (and (>= iid 0) (and (< iid ne) @(TlasEntry.active (Array.unsafe-nth ents iid))))
+              (Array.push-back! &kept @src))))
+        (TmblasPocket.set-inst-sources! pock kept))))
+
+  ;; Scale unit-frame `MlasMoment` monopoles (`4..6`), dipoles (`8..10`), and quadrupoles (`14..19`) in-place
+  (defn scale-unit-moments-arr! [umoms m-scale l-scale]
+    (for [u 0 (Array.length umoms)]
+      (let [w (MlasMoment.words (Array.unsafe-nth umoms u))]
+        (do
+          (Array.aset! w 4  (* @(Array.unsafe-nth w 4)  m-scale))
+          (Array.aset! w 5  (* @(Array.unsafe-nth w 5)  m-scale))
+          (Array.aset! w 6  (* @(Array.unsafe-nth w 6)  l-scale))
+          (Array.aset! w 8  (* @(Array.unsafe-nth w 8)  m-scale))
+          (Array.aset! w 9  (* @(Array.unsafe-nth w 9)  m-scale))
+          (Array.aset! w 10 (* @(Array.unsafe-nth w 10) m-scale))
+          (for [qi 14 20]
+            (Array.aset! w qi (* @(Array.unsafe-nth w qi) m-scale)))))))
+
+  ;; Scale `TmblasInstSource` (`m, q ~ s^3`, `lum ~ s`) in `O(bricks)` for zero-VRAM `TLAS` instance scaling!
+  (defn scale-pocket-inst-mlas! [pock iid eff-s update-umoms?]
+    (let [isrcs (TmblasPocket.inst-sources pock)
+          s2    (* eff-s eff-s)
+          s3    (* s2 eff-s)]
+      (for [i 0 (Array.length isrcs)]
+        (let [src (Array.unsafe-nth isrcs i)]
+          (when (= @(TmblasInstSource.inst-id src) iid)
+            (do
+              (TmblasInstSource.set-voxel-mass!   src (* @(TmblasInstSource.voxel-mass src)   s3))
+              (TmblasInstSource.set-voxel-charge! src (* @(TmblasInstSource.voxel-charge src) s3))
+              (TmblasInstSource.set-voxel-lum!    src (* @(TmblasInstSource.voxel-lum src)    eff-s))
+              (when update-umoms?
+                (scale-unit-moments-arr! (TmblasInstSource.unit-moments src) s3 eff-s))))))))
+
+  ;; Scale `TmblasDagSource` (`m, q ~ s^3`, `lum ~ s^2`) in `O(moments)` for zero-VRAM `HashDag64` scaling!
+  (defn scale-pocket-dag-mlas! [pock idag eff-s]
+    (let [dsrcs (TmblasPocket.dag-sources pock)
+          s2    (* eff-s eff-s)
+          s3    (* s2 eff-s)]
+      (for [i 0 (Array.length dsrcs)]
+        (let [ds (Array.unsafe-nth dsrcs i)]
+          (when (= @(TmblasDagSource.inst-id ds) idag)
+            (do
+              (TmblasDagSource.set-full-solid-mass!   ds (* @(TmblasDagSource.full-solid-mass ds)   s3))
+              (TmblasDagSource.set-full-solid-charge! ds (* @(TmblasDagSource.full-solid-charge ds) s3))
+              (TmblasDagSource.set-full-solid-lum!    ds (* @(TmblasDagSource.full-solid-lum ds)    s2))
+              (scale-unit-moments-arr! (TmblasDagSource.unit-moments ds) s3 s2)))))))
+
+  ;; Recursively co-scale a nested child `TmblasPocket` (and all grandchild sub-pockets!) in lockstep around `host-wpos`!
+  (defn cascade-pocket-scale! [world child-pid host-wpos d-oct]
+    (let [cp      (Array.unsafe-nth (TmblasWorld.pockets world) child-pid)
+          old-anc @(TmblasPocket.anchor cp)
+          old-scl @(TmblasPocket.scale cp)
+          rel-old (InfinitePos.rebase-delta &old-anc host-wpos &old-scl)
+          new-scl (InfiniteScale.zoom &old-scl d-oct)
+          new-anc (InfinitePos.add-scaled host-wpos &rel-old &new-scl)
+          sub-k   @(TmblasPocket.children cp)]
+      (do
+        (TmblasPocket.set-scale!  cp new-scl)
+        (TmblasPocket.set-anchor! cp new-anc)
+        (for [k 0 (Array.length &sub-k)]
+          (let [gk @(Array.unsafe-nth &sub-k k)]
+            (cascade-pocket-scale! world gk (TmblasPocket.anchor cp) d-oct))))))
+
+  ;; Co-scale all active child (and grandchild) `TmblasPocket`s hosted on `(host-pid, host-iid)` around `host-local-pos` by `eff-s`!
+  (defn cascade-host-children-scale! [world host-pid host-iid host-local-pos eff-s]
+    (let [pocks (TmblasWorld.pockets world)]
+      (when (and (> eff-s 0.0) (and (>= host-pid 0) (< host-pid (Array.length pocks))))
+        (let [pock      (Array.unsafe-nth pocks host-pid)
+              host-wpos (pocket-local->world-pos pock host-local-pos)
+              d-oct     (/ (Double.log eff-s) (Double.log 2.0))
+              kids      @(TmblasPocket.children pock)]
+          (for [k 0 (Array.length &kids)]
+            (let [cid @(Array.unsafe-nth &kids k)
+                  cp  (Array.unsafe-nth (TmblasWorld.pockets world) cid)]
+              (when (and @(TmblasPocket.active cp) (= @(TmblasPocket.host-inst-id cp) host-iid))
+                (cascade-pocket-scale! world cid &host-wpos d-oct))))))))
 )

@@ -34,6 +34,9 @@
 (defn pde-zero-src [x y z]
   (do (ignore x) (ignore y) (ignore z) 0.0))
 
+(defn plug-ball-sdf [x y z]
+  (MatSDF.init (- (Double.sqrt (+ (* x x) (+ (* y y) (* z z)))) 0.65) 7.0f))
+
 (defn main []
   (let [state (Test.State.init 0 0)]
     (do
@@ -190,7 +193,7 @@
                                 "Multiscale raycast crosses from 1m pocket into 1mm nested Micro-Pore"))
                   (set! state (Test.assert-equal &state p2 @(TmblasMultiscaleHit.pocket-id &mhit)
                                 "Multiscale raycast hits finer 1mm Micro-Pore crystal BEFORE 1m boulder back-wall"))
-                  (set! state (Test.assert-equal &state 77 (cslab-u2i @(TmblasMultiscaleHit.payload &mhit))
+                  (set! state (Test.assert-equal &state 77 (cinterop-u2i @(TmblasMultiscaleHit.payload &mhit))
                                 "Multiscale raycast returns exact Micro-Pore crystal payload 77"))
                   (for [bi 0 (Array.length &blas-arr)]
                     (PyramidBlas64.clear! (Array.unsafe-nth &blas-arr bi) &rpool))))
@@ -226,7 +229,7 @@
                       (set! state (Test.assert-equal &state 48 (Array.length &fmm-all)
                                     "solve-pocket-fmm evaluates all 32 Menger sectors + 16 vortex particles in O(N)"))))
 
-                  ;; Hybrid `BaseSDF (+) SparseDeltaBlas` + `Walk-on-Spheres` & `AwakeBrick64` / `D3Q19` LBM sanity!
+                  ;; Hybrid `BaseSDF (+) SparseDeltaBlas` + `Walk-on-Spheres` & `AwakeBrick64` PDE sanity!
                   (let [dp-hyb (RingPool.new 64 1024)
                         delta  (SdfDeltaBlas.new &dp-hyb 32 &(Vector3.init 0.0 0.0 0.0) 0.08)
                         wcfg   (SdfWos.default-config 300 0.003 0.0 false false)
@@ -246,7 +249,7 @@
                                                                     (< @(SdfWosResult.value &wres) 700.0))
                                         "TmblasPde.solve-world-hybrid-wos solves cross-scale 3D heat conduction in carved pocket cavern"))
                           (set! state (Test.assert-true &state (and @(TmblasMultiscaleHit.hit &hhit)
-                                                                    (= 7 (cslab-u2i @(TmblasMultiscaleHit.payload &hhit))))
+                                                                    (= 7 (cinterop-u2i @(TmblasMultiscaleHit.payload &hhit))))
                                         "TmblasPde.raycast-pocket-hybrid-sdf hits stamped mat-7 core inside carved pocket cavern"))))
                       (SdfDeltaBlas.clear! &delta &dp-hyb)
                       (set! state (Test.assert-equal &state 0 (RingPool.live-count &dp-hyb)
@@ -305,6 +308,77 @@
                           (WGPU.free-context ctx)
                           (set! state (Test.assert-true &state true
                                         "TmblasWGSL unified multiscale shader compiled on Radeon RX 580"))))))
+
+              ;; 7. Verify `carp-pde` (`PdeGrid` + `TmblasPde.sync-pyramid-inst-to-pde!` + `FOLD_BIT` solid folding)!
+              (let [pb-t   (PyramidBlas64.new &rpool 16 1)
+                    pdeg   (PdeGrid.new 2 16 128 1.0 2 0.001 0.0002)
+                    z3     (Vector3.init 0.0 0.0 0.0)
+                    _      (PyramidBlas64.set-folded-brick! &pb-t &rpool 1 1 1 (Uint32.from-long 7l))
+                    nsync  (TmblasPde.sync-pyramid-inst-to-pde! &pdeg &z3 &pb-t &rpool &z3 &q0 1.0)
+                    nfold  (PdeGrid.folded-brick-count &pdeg)
+                    w-test (InfinitePos.from-scaled-vec3 &(Vector3.init 2.5 -1.5 4.5) &s-mid)
+                    v-test (TmblasPde.world-pos->pde-voxel &world p1 &pdeg &z3 &w-test)
+                    w-back (TmblasPde.pde-voxel->world-pos &world p1 &pdeg &z3 &v-test)
+                    rt-err (Vector3.mag &(InfinitePos.rebase-delta &w-back &w-test &s-mid))]
+                (do
+                  (set! state (Test.assert-true &state (and (= nsync 64) (and (= nfold 1) (< rt-err 0.000001)))
+                                "TmblasPde syncs pocket PyramidBlas64 obstacles into PdeGrid (folding FOLD_BIT solid bricks!) & round-trips InfinitePos"))
+                  (PdeGrid.clear! &pdeg)
+                  (PyramidBlas64.clear! &pb-t &rpool)))
+
+              ;; 8. Verify `TmblasPlugs` (`16x` Telescoping Pocket Plug bake, `2x2x2` punch, 6-DOF pose sync, & lossless restore)!
+              (let [ppool (RingPool.new 64 2048)
+                    par-b (PyramidBlas64.new &ppool 64 1)
+                    _     (SdfBaker.bake-sdf-pyramid! &par-b &ppool &plug-ball-sdf)
+                    sol0  (PyramidBlas64.count-solid-capped &par-b 500000)
+                    chd-b (TmblasPlugs.bake-child-blas! &par-b &ppool 51 31 31)
+                    sw8   (Array.replicate 8 &(Uint32.from-long 0l))
+                    ssol  (TmblasPlugs.punch-parent-2x2x2! &par-b &ppool 51 31 31 &sw8)
+                    sol-p (PyramidBlas64.count-solid-capped &par-b 500000)
+                    rel-p (TmblasPlugs.child-rel-pos 51 31 31 1.0)
+                    tlas1 (TmblasPocket.tlas (Array.unsafe-nth (TmblasWorld.pockets &world) p1))
+                    piid  (TlasIndex.add! tlas1 &rel-p &q0 0.0625 64 0 TLAS_LAYER_MATTER 9001)
+                    plugs [(TelescopingPlug.init p1 piid 0 ibld 51 31 31 (Vector3.copy &rel-p) 0.0625 (Array.copy &sw8) ssol 1)]
+                    q-rot (Quaternion.from-axis-angle (Vector3.init 0.0 1.0 0.0) 1.5707963267948966)]
+                (do
+                  (set! state (Test.assert-true &state (and (> (PyramidBlas64.count-solid-capped &chd-b 1000) 100)
+                                                            (> (PyramidBlas64.folded-brick-count &chd-b) 4))
+                                "TmblasPlugs.bake-child-blas! bakes 16x finer skirt-tucked plug with FOLD_BIT interior bricks"))
+                  (set! state (Test.assert-true &state (and (< sol-p sol0) (> ssol 0))
+                                "TmblasPlugs.punch-parent-2x2x2! saves solid mask and punches 2x2x2 parent aperture"))
+                  (TlasIndex.update-pose! tlas1 ibld &(Vector3.init 10.0 0.0 0.0) &q-rot 1.0)
+                  (TmblasPlugs.sync-poses! &world &plugs)
+                  (let [cpos @(TlasEntry.pos (Array.unsafe-nth (TlasIndex.entries tlas1) piid))
+                        epos (Vector3.add &(Vector3.init 10.0 0.0 0.0) &(Quaternion.rotate &q-rot &rel-p))]
+                    (set! state (Test.assert-true &state (and (= (TmblasPlugs.resolve-root-inst &plugs p1 piid) ibld)
+                                                              (< (Vector3.mag &(Vector3.sub &cpos &epos)) 0.0000001))
+                                  "TmblasPlugs.sync-poses! co-rotates 16x plug with <1e-7 slip & resolves root-inst")))
+                  (TlasIndex.update-pose! tlas1 ibld &(Vector3.init 10.0 0.0 0.0) &q-rot 2.0)
+                  (TmblasPlugs.scale-children! &world &plugs p1 ibld 2.0)
+                  (let [cpos2 @(TlasEntry.pos (Array.unsafe-nth (TlasIndex.entries tlas1) piid))
+                        epos2 (Vector3.add &(Vector3.init 10.0 0.0 0.0) &(Quaternion.rotate &q-rot &(Vector3.mul &rel-p 2.0)))
+                        pvs2  @(TelescopingPlug.plug-vs (Array.unsafe-nth &plugs 0))]
+                    (set! state (Test.assert-true &state (and (near= pvs2 0.125 0.0000001)
+                                                              (< (Vector3.mag &(Vector3.sub &cpos2 &epos2)) 0.0000001))
+                                  "TmblasPlugs.scale-children! co-scales plug-vs & radial offset in lockstep")))
+                  (let [s2-before @(TmblasPocket.scale (Array.unsafe-nth (TmblasWorld.pockets &world) p2))]
+                    (do
+                      (TmblasWorld.scale-pocket-inst-mlas! (Array.unsafe-nth (TmblasWorld.pockets &world) p1) ibld 2.0 true)
+                      (TmblasWorld.cascade-host-children-scale! &world p1 ibld &(Vector3.init 10.0 0.0 0.0) 2.0)
+                      (TmblasWorld.propagate-fields! &world)
+                      (let [s2-after  @(TmblasPocket.scale (Array.unsafe-nth (TmblasWorld.pockets &world) p2))
+                            rm1-after (MlasMoment.mass (TmblasPocket.root-moment (Array.unsafe-nth (TmblasWorld.pockets &world) p1)))]
+                        (set! state (Test.assert-true &state (and (near= (InfiniteScale.ratio-f64 &s2-after &s2-before) 2.0 0.000001)
+                                                                  (> rm1-after 80000.0))
+                                      "TmblasWorld.scale-pocket-inst-mlas! (s^3 mass) & cascade-host-children-scale! co-scale child pockets")))))
+                  (TlasIndex.remove! tlas1 piid)
+                  (TmblasPlugs.restore-parent-2x2x2! &par-b &ppool 51 31 31 &sw8 ssol)
+                  (set! state (Test.assert-equal &state sol0 (PyramidBlas64.count-solid-capped &par-b 500000)
+                                "TmblasPlugs.restore-parent-2x2x2! restores 100% of punched parent voxels & refolds"))
+                  (PyramidBlas64.clear! &chd-b &ppool)
+                  (PyramidBlas64.clear! &par-b &ppool)
+                  (set! state (Test.assert-equal &state 0 (RingPool.live-count &ppool)
+                                "TmblasPlugs frees 100% of RingPool slots"))))
 
               (set! state (Test.assert-equal &state 0 (RingPool.live-count &rpool)
                             "All RingPool bricks freed cleanly after TMBLAS test"))))))

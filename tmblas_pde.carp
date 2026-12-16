@@ -73,5 +73,174 @@
                 wpos
                 wnorm
                 0 0 0
-                (cslab-i2u @(SdfTraceHit.mat &thit)))))))))
+                (cinterop-i2u @(SdfTraceHit.mat &thit)))))))))
+
+  ;; ===========================================================================
+  ;; 5. `carp-pde` (`PdeGrid`, `defpde`, `PdeCoupling`, `PdeMultiscale`) Bridge!
+  ;; ===========================================================================
+
+  ;; Convert a bi-infinite `InfinitePos` into floating-point `(vx, vy, vz)` voxel
+  ;; coordinates inside a pocket-anchored `PdeGrid` centered at `grid-local-center`.
+  (defn world-pos->pde-voxel [world pocket-id grid grid-local-center world-pos]
+    (let [pock    (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
+          loc-p   (TmblasWorld.world-pos->pocket-local pock world-pos)
+          h       (max (Double.pow 10.0 -290.0) @(PdeGrid.cell-h grid))
+          dm-half (* 0.5 (Double.from-int (PdeGrid.dim grid)))
+          rel     (Vector3.sub &loc-p grid-local-center)]
+      (Vector3.init (+ (/ @(Vector3.x &rel) h) dm-half)
+                    (+ (/ @(Vector3.y &rel) h) dm-half)
+                    (+ (/ @(Vector3.z &rel) h) dm-half))))
+
+  ;; Convert floating-point `(vx, vy, vz)` voxel coordinates inside a pocket-anchored
+  ;; `PdeGrid` centered at `grid-local-center` back into an exact `InfinitePos`!
+  (defn pde-voxel->world-pos [world pocket-id grid grid-local-center vox-pos]
+    (let [pock    (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
+          h       @(PdeGrid.cell-h grid)
+          dm-half (* 0.5 (Double.from-int (PdeGrid.dim grid)))
+          loc-p   (Vector3.init (+ @(Vector3.x grid-local-center) (* (- @(Vector3.x vox-pos) dm-half) h))
+                                (+ @(Vector3.y grid-local-center) (* (- @(Vector3.y vox-pos) dm-half) h))
+                                (+ @(Vector3.z grid-local-center) (* (- @(Vector3.z vox-pos) dm-half) h)))]
+      (TmblasWorld.pocket-local->world-pos pock &loc-p)))
+
+  ;; Sample solid `mat_u8` (`1..255`) from a `PyramidBlas64` at integer voxel `(ix, iy, iz)`
+  ;; using its `solid_lo / solid_hi` header bitmask (`0` if empty or exterior `+1` SDF halo!).
+  (defn- sample-pyramid-solid-mat [sblas pool ix iy iz]
+    (let [dm @(PyramidBlas64.dim sblas)]
+      (if (or (< ix 0) (or (< iy 0) (or (< iz 0) (or (>= ix dm) (or (>= iy dm) (>= iz dm))))))
+        0
+        (let [bi   (PyramidBlas64.brick-index sblas (/ ix 4) (/ iy 4) (/ iz 4))
+              slot @(Array.unsafe-nth (PyramidBlas64.dir sblas) bi)
+              z    (Uint32.from-long 0l)]
+          (if (Uint32.= slot z)
+            0
+            (if (cblas-fold? slot)
+              (max 1 (Int.bit-and (cblas-payload-int slot) 255))
+              (let [pid (cblas-payload-int slot)
+                    hb  (* pid 8)
+                    slo @(Array.unsafe-nth (PyramidBlas64.headers sblas) (+ hb 2))
+                    shi @(Array.unsafe-nth (PyramidBlas64.headers sblas) (+ hb 3))
+                    bit (PyramidBlas64.local-bit (Int.bit-and ix 3) (Int.bit-and iy 3) (Int.bit-and iz 3))]
+                (if (not (cblas-bit? slo shi bit))
+                  0
+                  (max 1 (Int.bit-and (cinterop-u2i (PyramidBlas64.get-u32 sblas pool ix iy iz)) 255))))))))))
+
+  ;; Rasterize a `PyramidBlas64` instance `(inst-pos, inst-rot, inst-vs)` into a `PdeGrid`
+  ;; centered at `grid-local-center`:
+  ;;   - Preserves per-voxel `mat_u8` (`1..255`) for `PdeGrid`'s `256`-material LUT!
+  ;;   - Folds 100%-solid uniform-material `4x4x4` interior bricks inline into `CPDE_SOLID_FOLD_TAG`
+  ;;     (`0` `RingPool` slots!), while stamping boundary cut-cells voxel-accurately!
+  (defn sync-pyramid-inst-to-pde! [grid grid-local-center sblas pool inst-pos inst-rot inst-vs]
+    (let [gdim   (PdeGrid.dim grid)
+          gbdim  (PdeGrid.bdim grid)
+          ghalf  (* 0.5 (Double.from-int gdim))
+          h      @(PdeGrid.cell-h grid)
+          sdim   @(PyramidBlas64.dim sblas)
+          shalf  (* 0.5 (Double.from-int sdim))
+          tiny   (Double.pow 10.0 -290.0)
+          inv-vs (/ 1.0 (max tiny inst-vs))
+          irot   (Quaternion.conjugate inst-rot)
+          srad   (* (* 0.87 (Double.from-int sdim)) inst-vs)
+          grad   (* (* 0.87 (Double.from-int gdim)) h)
+          b-rad  (* 3.5 h)
+          mats64 (Array.replicate 64 &0)
+          touched 0]
+      (if (>= (Vector3.mag &(Vector3.sub inst-pos grid-local-center)) (+ srad grad))
+        0
+        (do
+          (for [bz 0 gbdim]
+            (for [by 0 gbdim]
+              (for [bx 0 gbdim]
+                (let [bc-loc (Vector3.init (+ @(Vector3.x grid-local-center) (* (- (+ (Double.from-int (* bx 4)) 2.0) ghalf) h))
+                                           (+ @(Vector3.y grid-local-center) (* (- (+ (Double.from-int (* by 4)) 2.0) ghalf) h))
+                                           (+ @(Vector3.z grid-local-center) (* (- (+ (Double.from-int (* bz 4)) 2.0) ghalf) h)))]
+                  (when (< (Vector3.mag &(Vector3.sub &bc-loc inst-pos)) (+ srad b-rad))
+                    (let [n-sol    0
+                          mat0     -1
+                          uniform? true]
+                      (do
+                        (for [lz 0 4]
+                          (for [ly 0 4]
+                            (for [lx 0 4]
+                              (let [vx  (+ (* bx 4) lx)
+                                    vy  (+ (* by 4) ly)
+                                    vz  (+ (* bz 4) lz)
+                                    idx (+ (* lz 16) (+ (* ly 4) lx))
+                                    wpt (Vector3.init (+ @(Vector3.x grid-local-center) (* (- (+ (Double.from-int vx) 0.5) ghalf) h))
+                                                      (+ @(Vector3.y grid-local-center) (* (- (+ (Double.from-int vy) 0.5) ghalf) h))
+                                                      (+ @(Vector3.z grid-local-center) (* (- (+ (Double.from-int vz) 0.5) ghalf) h)))
+                                    slc (Quaternion.rotate &irot &(Vector3.sub &wpt inst-pos))
+                                    ix  (Double.to-int (Double.floor (+ (* @(Vector3.x &slc) inv-vs) shalf)))
+                                    iy  (Double.to-int (Double.floor (+ (* @(Vector3.y &slc) inv-vs) shalf)))
+                                    iz  (Double.to-int (Double.floor (+ (* @(Vector3.z &slc) inv-vs) shalf)))
+                                    m   (sample-pyramid-solid-mat sblas pool ix iy iz)]
+                                (do
+                                  (Array.aset! &mats64 idx m)
+                                  (if (> m 0)
+                                    (do
+                                      (set! n-sol (+ n-sol 1))
+                                      (if (< mat0 0)
+                                        (set! mat0 m)
+                                        (when (/= m mat0) (set! uniform? false))))
+                                    (set! uniform? false)))))))
+                        (when (> n-sol 0)
+                          (do
+                            (set! touched (+ touched n-sol))
+                            (if (and (= n-sol 64) uniform?)
+                              (let [ cur-sl @(Array.unsafe-nth (PyramidBlas64.dir (PdeGrid.blas grid))
+                                                               (PyramidBlas64.brick-index (PdeGrid.blas grid) bx by bz))]
+                                (if (Uint32.= cur-sl (Uint32.from-long 0l))
+                                  (PdeGrid.fill-solid-box!
+                                    grid (* bx 4) (+ (* bx 4) 3) (* by 4) (+ (* by 4) 3) (* bz 4) (+ (* bz 4) 3) mat0)
+                                  (for [lz 0 4]
+                                    (for [ly 0 4]
+                                      (for [lx 0 4]
+                                        (PdeGrid.set-solid-voxel!
+                                          grid (+ (* bx 4) lx) (+ (* by 4) ly) (+ (* bz 4) lz) true mat0))))))
+                              (for [lz 0 4]
+                                (for [ly 0 4]
+                                  (for [lx 0 4]
+                                    (let [m @(Array.unsafe-nth &mats64 (+ (* lz 16) (+ (* ly 4) lx)))]
+                                      (when (> m 0)
+                                        (PdeGrid.set-solid-voxel!
+                                          grid (+ (* bx 4) lx) (+ (* by 4) ly) (+ (* bz 4) lz) true m))))))))))))))))
+          touched))))
+
+  ;; Sync all active `layer-mask` `PyramidBlas64` instances inside `pocket-id` overlapping `grid-local-center` into `grid`,
+  ;; and align `PdeGrid.origin` to `grid-local-center - 0.5 * dim * cell_h` so `PdeCoupling` & `PdeMultiscale` use exact pocket coords!
+  (defn sync-pocket-matter-to-pde! [world pocket-id blas-array ring-pool layer-mask grid grid-local-center]
+    (let [pock  (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
+          ents  (TlasIndex.entries (TmblasPocket.tlas pock))
+          nb    (Array.length blas-array)
+          ghalf (* (* 0.5 (Double.from-int (PdeGrid.dim grid))) @(PdeGrid.cell-h grid))
+          gmin  (Vector3.sub grid-local-center &(Vector3.init ghalf ghalf ghalf))
+          total 0]
+      (do
+        (PdeGrid.set-origin-pos! grid &gmin)
+        (for [i 0 (Array.length ents)]
+          (let [ent (Array.unsafe-nth ents i)
+                bid @(TlasEntry.blas-id ent)]
+            (when (and @(TlasEntry.active ent)
+                       (and (/= (Int.bit-and @(TlasEntry.layer-mask ent) layer-mask) 0)
+                            (and (>= bid 0) (< bid nb))))
+              (set! total
+                (+ total
+                   (sync-pyramid-inst-to-pde!
+                     grid grid-local-center
+                     (Array.unsafe-nth blas-array bid)
+                     ring-pool
+                     (TlasEntry.pos ent)
+                     (TlasEntry.rot ent)
+                     @(TlasEntry.voxel-size ent)))))))
+        total)))
+
+  ;; Integrate 6-DOF cut-cell rigid-body pressure force & torque (`PdeWrench`) inside `grid`
+  ;; centered at `grid-local-center` about pocket-local `body-com-local`!
+  (defn integrate-pocket-pde-wrench [grid grid-local-center p-or-rho-ch temp-ch r-gas
+                                     x0 x1 y0 y1 z0 z1 body-com-local]
+    (let [ghalf (* (* 0.5 (Double.from-int (PdeGrid.dim grid))) @(PdeGrid.cell-h grid))
+          gmin  (Vector3.sub grid-local-center &(Vector3.init ghalf ghalf ghalf))]
+      (do
+        (PdeGrid.set-origin-pos! grid &gmin)
+        (PdeCoupling.integrate-wall-wrench
+          grid p-or-rho-ch temp-ch r-gas x0 x1 y0 y1 z0 z1 body-com-local))))
 )
