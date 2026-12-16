@@ -338,7 +338,7 @@
                     rel-p (TmblasPlugs.child-rel-pos 51 31 31 1.0)
                     tlas1 (TmblasPocket.tlas (Array.unsafe-nth (TmblasWorld.pockets &world) p1))
                     piid  (TlasIndex.add! tlas1 &rel-p &q0 0.0625 64 0 TLAS_LAYER_MATTER 9001)
-                    plugs [(TelescopingPlug.init p1 piid 0 ibld 51 31 31 (Vector3.copy &rel-p) 0.0625 (Array.copy &sw8) ssol 1)]
+                    plugs [(TelescopingPlug.init p1 piid 0 ibld 51 31 31 (Vector3.copy &rel-p) 0.0625 (Array.copy &sw8) ssol 1 false)]
                     q-rot (Quaternion.from-axis-angle (Vector3.init 0.0 1.0 0.0) 1.5707963267948966)]
                 (do
                   (set! state (Test.assert-true &state (and (> (PyramidBlas64.count-solid-capped &chd-b 1000) 100)
@@ -375,6 +375,30 @@
                   (TmblasPlugs.restore-parent-2x2x2! &par-b &ppool 51 31 31 &sw8 ssol)
                   (set! state (Test.assert-equal &state sol0 (PyramidBlas64.count-solid-capped &par-b 500000)
                                 "TmblasPlugs.restore-parent-2x2x2! restores 100% of punched parent voxels & refolds"))
+                  ;; Test Nyquist-safe `16^3 -> 1` coarsening on edited plug eviction (`carved hole` + `stamped Gold mat 7 at 1400 K`)!
+                  (let [sw8b  (Array.replicate 8 &(Uint32.from-long 0l))
+                        ssolb (TmblasPlugs.punch-parent-2x2x2! &par-b &ppool 51 31 31 &sw8b)
+                        box6  [0 0 0 0 0 0]
+                        hot7  (cblas-pack-solid-sdf-word 7 -1.0 1400.0)]
+                    (do
+                      ;; Carve octant `dx=0, dy=0, dz=0` (`[16..31]^3` -> parent `(51, 31, 31)`) wide open,
+                      ;; and fill formerly-air octant `dx=1, dy=0, dz=0` (`[32..47] x [16..31]^2` -> parent `(52, 31, 31)`) with `1400 K` Gold (`mat 7`)!
+                      (ignore (SdfBaker.sculpt-sphere-sdf! &chd-b &ppool 24.0 24.0 24.0 10.5 true 1 &box6))
+                      (for [vz 18 30]
+                        (for [vy 18 30]
+                          (for [vx 34 46]
+                            (PyramidBlas64.set-u32! &chd-b &ppool vx vy vz hot7 true false))))
+                      (let [eflg (TmblasPlugs.evict-into-parent-2x2x2! &par-b &chd-b &ppool 51 31 31 &sw8b ssolb true)
+                            w51  (PyramidBlas64.get-u32 &par-b &ppool 51 31 31)
+                            w52  (PyramidBlas64.get-u32 &par-b &ppool 52 31 31)]
+                        (set! state (Test.assert-true &state
+                          (and (/= (Int.bit-and eflg 2) 0)
+                               (and (/= (Int.bit-and eflg 4) 0)
+                                    (and (not (BlasVoxel.inside-sdf? w51))
+                                         (and (BlasVoxel.inside-sdf? w52)
+                                              (and (= (Int.bit-and (cinterop-u2i w52) 255) 7)
+                                                   (> (cblas-get-voxel-temp-k w52) 1100.0))))))
+                          "TmblasPlugs.evict-into-parent-2x2x2! coarsens carved breach, stamped mat-7 clay, & 1400 K heat into parent")))))
                   (PyramidBlas64.clear! &chd-b &ppool)
                   (PyramidBlas64.clear! &par-b &ppool)
                   (set! state (Test.assert-equal &state 0 (RingPool.live-count &ppool)

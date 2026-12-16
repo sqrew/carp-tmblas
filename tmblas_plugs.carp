@@ -21,6 +21,13 @@
              uint32_t* out_info5, uint32_t* out_words64)"
   "$DECL { return ctmblas_bake_plug_brick(pdir, phdr, pool, pdim, pbdim, px0, py0, pz0, dbx, dby, dbz, out_info5, out_words64); }")
 
+(deftemplate ctmblas-coarsen-plug-2x2x2-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int (Ptr Uint32) (Ptr Int)] Int)
+  "int $NAME(uint32_t* plug_dir, uint32_t* plug_hdr, uint32_t* pool,
+             uint32_t* saved_words8, int saved_solid,
+             uint32_t* out_words8, int* out_solid)"
+  "$DECL { return ctmblas_coarsen_plug_2x2x2(plug_dir, plug_hdr, pool, saved_words8, saved_solid, out_words8, out_solid); }")
+
 (deftype TelescopingPlug [
   pocket-id   Int
   plug-iid    Int               ;; `TlasEntry` `inst-id` of this `64^3` `16x`-finer Pocket Plug
@@ -34,6 +41,7 @@
   saved-words (Array Uint32)    ;; `8` original 32-bit voxel words of parent `[px0..px0+1]^3`
   saved-solid Int               ;; `8`-bit bitmask of original solid flags (`<= 0` SDF) for lossless LRU eviction
   last-touch  Int               ;; Monotonic LRU touch tick
+  edited      Bool              ;; True iff plug voxels were modified (triggers Nyquist-safe `16^3 -> 1` coarsening on eviction!)
 ])
 
 (defmodule TmblasPlugs
@@ -76,6 +84,30 @@
                 (set! cur @(TelescopingPlug.parent-iid (Array.unsafe-nth plugs pi)))
                 (set! hops (+ hops 1))))))
         cur)))
+
+  ;; Sum `rel-pos` up a multi-hop `TelescopingPlug` chain into the root rigid body's local frame (`0.0` substep lag!)
+  (defn root-rel-pos [plugs pid iid]
+    (let [cur  iid
+          acc  (Vector3.init 0.0 0.0 0.0)
+          hops 0
+          go?  true]
+      (do
+        (while (and go? (< hops 12))
+          (let [pi (find-idx plugs pid cur)]
+            (if (< pi 0)
+              (set! go? false)
+              (let [plg (Array.unsafe-nth plugs pi)]
+                (do
+                  (set! acc (Vector3.add &acc (TelescopingPlug.rel-pos plg)))
+                  (set! cur @(TelescopingPlug.parent-iid plg))
+                  (set! hops (+ hops 1)))))))
+        acc)))
+
+  ;; Mark `(pid, iid)` edited so LRU eviction coarsens macroscopic edits back into its parent `2x2x2` aperture!
+  (defn mark-edited! [plugs pid iid]
+    (let [pi (find-idx plugs pid iid)]
+      (when (>= pi 0)
+        (TelescopingPlug.set-edited! (Array.unsafe-nth plugs pi) true))))
 
   ;; Stamp `touch-tick` onto `(pid, iid)` and all of its `TelescopingPlug` ancestors!
   (defn touch-ancestors! [plugs pid iid touch-tick]
@@ -268,6 +300,40 @@
                   (/ px0 4) (min bd (+ (/ (+ px0 1) 4) 1))
                   (/ py0 4) (min bd (+ (/ (+ py0 1) 4) 1))
                   (/ pz0 4) (min bd (+ (/ (+ pz0 1) 4) 1)))))))
+
+  ;; Evict `plug-blas` back into `par-blas` at `[px0..px0+1]^3`:
+  ;;   - If `edited?` is false, restores `saved-words8` bit-for-bit (`O(1)`).
+  ;;   - If `edited?` is true, runs Nyquist-safe `16^3 -> 1` octant coarsening (`ctmblas_coarsen_plug_2x2x2`),
+  ;;     repairs the parent narrow-band SDF halo when topology changed, and returns flags bitmask
+  ;;     (`1 = parent modified`, `2 = topology/halo changed`, `4 = hot > 330 K`).
+  (defn evict-into-parent-2x2x2! [par-blas plug-blas ring-pool px0 py0 pz0 saved-words8 saved-solid edited?]
+    (if (not edited?)
+      (do
+        (restore-parent-2x2x2! par-blas ring-pool px0 py0 pz0 saved-words8 saved-solid)
+        0)
+      (let [z        (Uint32.from-long 0l)
+            out-w8   (Array.replicate 8 &z)
+            out-sm   [0]
+            flags    (ctmblas-coarsen-plug-2x2x2-c
+                       (cinterop-u32-arr-ptr (PyramidBlas64.dir plug-blas))
+                       (cinterop-u32-arr-ptr (PyramidBlas64.headers plug-blas))
+                       (RingPool.raw-ptr ring-pool)
+                       (cinterop-u32-arr-ptr saved-words8)
+                       saved-solid
+                       (cinterop-u32-arr-ptr &out-w8)
+                       (cinterop-i32-arr-ptr &out-sm))
+            new-sol  @(Array.unsafe-nth &out-sm 0)
+            dm       @(PyramidBlas64.dim par-blas)]
+        (do
+          (restore-parent-2x2x2! par-blas ring-pool px0 py0 pz0 &out-w8 new-sol)
+          (when (/= (Int.bit-and flags 2) 0)
+            (ignore (PyramidBlas64.repair-sdf-halo-box!
+                      par-blas ring-pool
+                      (max 0 (- px0 1)) (min (- dm 1) (+ px0 2))
+                      (max 0 (- py0 1)) (min (- dm 1) (+ py0 2))
+                      (max 0 (- pz0 1)) (min (- dm 1) (+ pz0 2))
+                      true)))
+          flags))))
 
   ;; Recursively co-scale any `TelescopingPlug` children (and multi-hop grandchildren!) anchored to `(pid, par-iid)` in lockstep!
   (defn scale-children! [world plugs pid par-iid eff-s]
