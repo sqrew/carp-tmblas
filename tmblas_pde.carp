@@ -102,9 +102,11 @@
                                 (+ @(Vector3.z grid-local-center) (* (- @(Vector3.z vox-pos) dm-half) h)))]
       (TmblasWorld.pocket-local->world-pos pock &loc-p)))
 
-  ;; Sample solid `mat_u8` (`1..255`) from a `PyramidBlas64` at integer voxel `(ix, iy, iz)`
-  ;; using its `solid_lo / solid_hi` header bitmask (`0` if empty or exterior `+1` SDF halo!).
-  (defn- sample-pyramid-solid-mat [sblas pool ix iy iz]
+  ;; Sample packed `(mat_u8 | (sdf_q8 << 8))` (`0` if empty vacuum outside narrowband!)
+  ;; from `PyramidBlas64` at integer voxel `(ix, iy, iz)`:
+  ;;   - Solid voxels (`solid_lo/hi` bit = 1): `mat in 1..255`, `q8 in 0..128` (`q8 = 0` for binary folded bricks).
+  ;;   - Open narrowband air-halo voxels (`occ_lo/hi` bit = 1, `solid` bit = 0, `q8 > 128`): `mat = 0`, `q8 in 129..255`.
+  (defn- sample-pyramid-mat-q8 [sblas pool ix iy iz]
     (let [dm @(PyramidBlas64.dim sblas)]
       (if (or (< ix 0) (or (< iy 0) (or (< iz 0) (or (>= ix dm) (or (>= iy dm) (>= iz dm))))))
         0
@@ -114,21 +116,38 @@
           (if (Uint32.= slot z)
             0
             (if (cblas-fold? slot)
-              (max 1 (Int.bit-and (cblas-payload-int slot) 255))
+              (let [pay (cblas-payload-int slot)
+                    m   (max 1 (Int.bit-and pay 255))
+                    q8  (Int.bit-and (Int.bit-shift-right pay 8) 255)]
+                (Int.bit-or m (Int.bit-shift-left q8 8)))
               (let [pid (cblas-payload-int slot)
                     hb  (* pid 8)
-                    slo @(Array.unsafe-nth (PyramidBlas64.headers sblas) (+ hb 2))
-                    shi @(Array.unsafe-nth (PyramidBlas64.headers sblas) (+ hb 3))
+                    hdr (PyramidBlas64.headers sblas)
+                    olo @(Array.unsafe-nth hdr (+ hb 0))
+                    ohi @(Array.unsafe-nth hdr (+ hb 1))
+                    slo @(Array.unsafe-nth hdr (+ hb 2))
+                    shi @(Array.unsafe-nth hdr (+ hb 3))
                     bit (PyramidBlas64.local-bit (Int.bit-and ix 3) (Int.bit-and iy 3) (Int.bit-and iz 3))]
-                (if (not (cblas-bit? slo shi bit))
-                  0
-                  (max 1 (Int.bit-and (cinterop-u2i (PyramidBlas64.get-u32 sblas pool ix iy iz)) 255))))))))))
+                (if (cblas-bit? slo shi bit)
+                  (let [vw (cinterop-u2i (PyramidBlas64.get-u32 sblas pool ix iy iz))
+                        m  (max 1 (Int.bit-and vw 255))
+                        q8 (Int.bit-and (Int.bit-shift-right vw 8) 255)]
+                    (Int.bit-or m (Int.bit-shift-left q8 8)))
+                  (if (cblas-bit? olo ohi bit)
+                    (let [vw (cinterop-u2i (PyramidBlas64.get-u32 sblas pool ix iy iz))
+                          q8 (Int.bit-and (Int.bit-shift-right vw 8) 255)]
+                      (if (> q8 128)
+                        (Int.bit-shift-left q8 8)
+                        0))
+                    0)))))))))
 
   ;; Rasterize a `PyramidBlas64` instance `(inst-pos, inst-rot, inst-vs)` into a `PdeGrid`
   ;; centered at `grid-local-center`:
   ;;   - Preserves per-voxel `mat_u8` (`1..255`) for `PdeGrid`'s `256`-material LUT!
-  ;;   - Folds 100%-solid uniform-material `4x4x4` interior bricks inline into `CPDE_SOLID_FOLD_TAG`
-  ;;     (`0` `RingPool` slots!), while stamping boundary cut-cells voxel-accurately!
+  ;;   - Unpacks smooth sub-voxel `sdf_q8` (both interior solid & `+sdf_q8 > 128` exterior narrowband air-halo)
+  ;;     into `PdeGrid.sdf-pool` via CSG union so curved Geodes & shards reflect waves without 90-deg staircases!
+  ;;   - Folds 100%-solid uniform-material deep interior `4x4x4` bricks inline into `CPDE_SOLID_FOLD_TAG`
+  ;;     (`0` `RingPool` slots!)!
   (defn sync-pyramid-inst-to-pde! [grid grid-local-center sblas pool inst-pos inst-rot inst-vs]
     (let [gdim   (PdeGrid.dim grid)
           gbdim  (PdeGrid.bdim grid)
@@ -142,7 +161,7 @@
           srad   (* (* 0.87 (Double.from-int sdim)) inst-vs)
           grad   (* (* 0.87 (Double.from-int gdim)) h)
           b-rad  (* 3.5 h)
-          mats64 (Array.replicate 64 &0)
+          mq64   (Array.replicate 64 &0)
           touched 0]
       (if (>= (Vector3.mag &(Vector3.sub inst-pos grid-local-center)) (+ srad grad))
         0
@@ -172,9 +191,10 @@
                                     ix  (Double.to-int (Double.floor (+ (* @(Vector3.x &slc) inv-vs) shalf)))
                                     iy  (Double.to-int (Double.floor (+ (* @(Vector3.y &slc) inv-vs) shalf)))
                                     iz  (Double.to-int (Double.floor (+ (* @(Vector3.z &slc) inv-vs) shalf)))
-                                    m   (sample-pyramid-solid-mat sblas pool ix iy iz)]
+                                    mq  (sample-pyramid-mat-q8 sblas pool ix iy iz)
+                                    m   (Int.bit-and mq 255)]
                                 (do
-                                  (Array.aset! &mats64 idx m)
+                                  (Array.aset! &mq64 idx mq)
                                   (if (> m 0)
                                     (do
                                       (set! n-sol (+ n-sol 1))
@@ -186,8 +206,8 @@
                           (do
                             (set! touched (+ touched n-sol))
                             (if (and (= n-sol 64) uniform?)
-                              (let [ cur-sl @(Array.unsafe-nth (PyramidBlas64.dir (PdeGrid.blas grid))
-                                                               (PyramidBlas64.brick-index (PdeGrid.blas grid) bx by bz))]
+                              (let [cur-sl @(Array.unsafe-nth (PyramidBlas64.dir (PdeGrid.blas grid))
+                                                              (PyramidBlas64.brick-index (PdeGrid.blas grid) bx by bz))]
                                 (if (Uint32.= cur-sl (Uint32.from-long 0l))
                                   (PdeGrid.fill-solid-box!
                                     grid (* bx 4) (+ (* bx 4) 3) (* by 4) (+ (* by 4) 3) (* bz 4) (+ (* bz 4) 3) mat0)
@@ -199,10 +219,22 @@
                               (for [lz 0 4]
                                 (for [ly 0 4]
                                   (for [lx 0 4]
-                                    (let [m @(Array.unsafe-nth &mats64 (+ (* lz 16) (+ (* ly 4) lx)))]
-                                      (when (> m 0)
-                                        (PdeGrid.set-solid-voxel!
-                                          grid (+ (* bx 4) lx) (+ (* by 4) ly) (+ (* bz 4) lz) true m))))))))))))))))
+                                    (let [mq @(Array.unsafe-nth &mq64 (+ (* lz 16) (+ (* ly 4) lx)))
+                                          m  (Int.bit-and mq 255)
+                                          q8 (Int.bit-and (Int.bit-shift-right mq 8) 255)
+                                          vx (+ (* bx 4) lx)
+                                          vy (+ (* by 4) ly)
+                                          vz (+ (* bz 4) lz)]
+                                      (if (and (> m 0) (= q8 0))
+                                        (PdeGrid.set-solid-voxel! grid vx vy vz true m)
+                                        (when (> q8 0)
+                                          (let [d-blas (* (- (Double.from-int q8) 128.0) 0.0125)
+                                                d-phys (if (> m 0)
+                                                         (min (* -0.355 h) (* (- d-blas 0.35) inst-vs))
+                                                         (+ (* -0.30 h) (* d-blas inst-vs)))]
+                                            (when (and (< d-phys (* 1.65 h))
+                                                       (< d-phys (PdeGrid.get-sdf grid vx vy vz)))
+                                              (PdeGrid.set-sdf! grid vx vy vz d-phys m)))))))))))))))))))
           touched))))
 
   ;; Sync all active `layer-mask` `PyramidBlas64` instances inside `pocket-id` overlapping `grid-local-center` into `grid`,
