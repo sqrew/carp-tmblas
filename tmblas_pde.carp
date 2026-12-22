@@ -15,6 +15,62 @@
 (use Vector3)
 (use Quaternion)
 
+(deftemplate ctmblas-eval-mlas-grav-grid-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float)
+       Int Int (Ptr Int) Int
+       (Ptr Double) (Ptr Int) Int
+       Double Double Double
+       Double Double Double Double
+       Int Int Int Int Int Int] ())
+  "void $NAME(uint32_t* dir, uint32_t* headers, float* buf_f,
+              int bdim, int n_ch, int* active_bricks, int n_active,
+              double* nodes_m24, int* nodes_meta4, int n_nodes,
+              double ox, double oy, double oz,
+              double cell_h, double theta, double g_const, double eps_soft,
+              int skip_a, int skip_b, int out_phi_ch, int out_gx_ch, int out_gy_ch, int out_gz_ch)"
+  "$DECL {
+      const int bd2 = bdim * bdim;
+      double out_f[24];
+      for (int a = 0; a < n_active; a++) {
+          int bi = active_bricks[a];
+          uint32_t sl = dir[bi];
+          if (sl == 0u || (sl & CPDE_FOLD_BIT) != 0u) continue;
+          uint32_t pid = sl & CPDE_PAYLOAD30;
+          const uint32_t* hdr8 = &headers[(size_t)pid * 8u];
+          int bz = bi / bd2, rem = bi - bz * bd2;
+          int by = rem / bdim, bx = rem - by * bdim;
+          size_t sbase = (size_t)pid * (size_t)n_ch * 64u;
+          for (int lz = 0; lz < 4; lz++) {
+              double wz = oz + ((double)(bz * 4 + lz) + 0.5) * cell_h;
+              for (int ly = 0; ly < 4; ly++) {
+                  double wy = oy + ((double)(by * 4 + ly) + 0.5) * cell_h;
+                  for (int lx = 0; lx < 4; lx++) {
+                      int bit = cpde_local_bit(lx, ly, lz);
+                      if (cpde_hdr_bit(hdr8, 2, bit)) {
+                          if (out_phi_ch >= 0) buf_f[sbase + (size_t)out_phi_ch * 64u + (size_t)bit] = 0.0f;
+                          if (out_gx_ch  >= 0) buf_f[sbase + (size_t)out_gx_ch  * 64u + (size_t)bit] = 0.0f;
+                          if (out_gy_ch  >= 0) buf_f[sbase + (size_t)out_gy_ch  * 64u + (size_t)bit] = 0.0f;
+                          if (out_gz_ch  >= 0) buf_f[sbase + (size_t)out_gz_ch  * 64u + (size_t)bit] = 0.0f;
+                          continue;
+                      }
+                      double wx = ox + ((double)(bx * 4 + lx) + 0.5) * cell_h;
+                      memset(out_f, 0, sizeof(out_f));
+                      if (n_nodes > 0) {
+                          cbmlas_eval_barnes_hut2(nodes_m24, nodes_meta4, n_nodes,
+                                                  wx, wy, wz, theta,
+                                                  g_const, 0.0, eps_soft,
+                                                  skip_a, skip_b, 0, out_f);
+                      }
+                      if (out_phi_ch >= 0) buf_f[sbase + (size_t)out_phi_ch * 64u + (size_t)bit] = (float)out_f[0];
+                      if (out_gx_ch  >= 0) buf_f[sbase + (size_t)out_gx_ch  * 64u + (size_t)bit] = (float)out_f[1];
+                      if (out_gy_ch  >= 0) buf_f[sbase + (size_t)out_gy_ch  * 64u + (size_t)bit] = (float)out_f[2];
+                      if (out_gz_ch  >= 0) buf_f[sbase + (size_t)out_gz_ch  * 64u + (size_t)bit] = (float)out_f[3];
+                  }
+              }
+          }
+      }
+  }")
+
 (defmodule TmblasPde
   ;; Solve `(-nabla^2 + sigma) u = f` at bi-infinite `world-pos` inside `pocket-id` via `SdfWos`!
   ;; Rotates the 1-step variance-reduced gradient `grad u` into world orientation and `query-scale` units!
@@ -275,4 +331,515 @@
         (PdeGrid.set-origin-pos! grid &gmin)
         (PdeCoupling.integrate-wall-wrench
           grid p-or-rho-ch temp-ch r-gas x0 x1 y0 y1 z0 z1 body-com-local))))
+
+  ;; Align `PdeGrid.origin` so `grid` (with its current `cell-h`) is centered at `grid-local-center` in pocket coords.
+  (defn align-pocket-pde-origin! [grid grid-local-center]
+    (let [ghalf (* (* 0.5 (Double.from-int (PdeGrid.dim grid))) @(PdeGrid.cell-h grid))
+          gmin  (Vector3.sub grid-local-center &(Vector3.init ghalf ghalf ghalf))]
+      (do
+        (PdeGrid.set-origin-pos! grid &gmin)
+        gmin)))
+
+  ;; Restore `grid`'s native pocket-local `(cell-h = h-local, origin = grid-local-center - 0.5 * dim * h-local)`.
+  (defn restore-pocket-pde-frame! [grid grid-local-center h-local]
+    (let [h (max (Double.pow 10.0 -290.0) h-local)]
+      (do
+        (PdeGrid.set-cell-h! grid h)
+        (ignore (align-pocket-pde-origin! grid grid-local-center)))))
+
+  ;; Return the live pocket-local center of `TelescopingPlug` `plugs[plug-idx]` (`parent_pos + rotate(parent_rot, rel_pos)`),
+  ;; ready for anchoring a `16x`-finer nested `PdeGrid` directly over the plug aperture!
+  (defn plug-pde-center-in-pocket [world plugs plug-idx]
+    (if (or (< plug-idx 0) (>= plug-idx (Array.length plugs)))
+      (Vector3.init 0.0 0.0 0.0)
+      (let [plg   (Array.unsafe-nth plugs plug-idx)
+            pid   @(TelescopingPlug.pocket-id plg)
+            piid  @(TelescopingPlug.plug-iid plg)
+            pari  @(TelescopingPlug.parent-iid plg)
+            pocks (TmblasWorld.pockets world)]
+        (if (or (< pid 0) (>= pid (Array.length pocks)))
+          (Vector3.init 0.0 0.0 0.0)
+          (let [ents (TlasIndex.entries (TmblasPocket.tlas (Array.unsafe-nth pocks pid)))
+                ne   (Array.length ents)]
+            (if (and (>= piid 0) (and (< piid ne) @(TlasEntry.active (Array.unsafe-nth ents piid))))
+              @(TlasEntry.pos (Array.unsafe-nth ents piid))
+              (if (and (>= pari 0) (and (< pari ne) @(TlasEntry.active (Array.unsafe-nth ents pari))))
+                (let [pent (Array.unsafe-nth ents pari)
+                      off  (Quaternion.rotate (TlasEntry.rot pent) (TelescopingPlug.rel-pos plg))]
+                  (Vector3.add (TlasEntry.pos pent) &off))
+                @(TelescopingPlug.rel-pos plg))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. 6-DOF Moving Cut-Cell Rigid-Body Wall Kinematics & Thin-Wall Rupture
+  ;; ---------------------------------------------------------------------------
+
+  ;; Bind 6-DOF moving rigid-body wall kinematics `(lin-vel-local, ang-vel-local)` of `TlasEntry` `inst-id`
+  ;; onto material tag `mat-id` inside `grid` (`div-moving` & `wall-vx/vy/vz/vn`), using `TlasEntry.pos` as pivot!
+  (defn set-pocket-inst-wall-motion! [world pocket-id inst-id mat-id lin-vel-local ang-vel-local grid grid-local-center]
+    (let [pocks (TmblasWorld.pockets world)]
+      (if (or (< pocket-id 0) (>= pocket-id (Array.length pocks)))
+        false
+        (let [ents (TlasIndex.entries (TmblasPocket.tlas (Array.unsafe-nth pocks pocket-id)))]
+          (if (or (< inst-id 0) (>= inst-id (Array.length ents)))
+            false
+            (let [ent (Array.unsafe-nth ents inst-id)]
+              (if (not @(TlasEntry.active ent))
+                false
+                (do
+                  (ignore (align-pocket-pde-origin! grid grid-local-center))
+                  (PdeGrid.set-wall-motion! grid mat-id lin-vel-local ang-vel-local (TlasEntry.pos ent))
+                  true))))))))
+
+  (defn clear-pocket-pde-wall-motions! [grid]
+    (PdeGrid.clear-all-wall-motions! grid))
+
+  ;; Pocket-aligned LUT-weighted thin-wall hoop-stress rupture (`out-breach-pos` returned in pocket-local coords!).
+  (defn rupture-pocket-pde-thin-walls! [grid grid-local-center p-or-rho-ch temp-ch r-gas
+                                        tensile-limit max-thickness x0 x1 y0 y1 z0 z1 out-breach-pos]
+    (do
+      (ignore (align-pocket-pde-origin! grid grid-local-center))
+      (PdeCoupling.rupture-thin-walls!
+        grid p-or-rho-ch temp-ch r-gas tensile-limit max-thickness
+        x0 x1 y0 y1 z0 z1 out-breach-pos)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Cross-Pocket & `16x` `TelescopingPlug` 2-Way Nested `PdeNestedSeam` Coupling
+  ;; ---------------------------------------------------------------------------
+
+  ;; Map `(g-coarse, coarse-local-center, h-coarse)` in `coarse-pid` and `(g-fine, fine-local-center, h-fine)` in `fine-pid`
+  ;; into `coarse-pid`'s unified physical coordinate frame (`origin` & `cell-h` in `coarse-pid` length units)!
+  ;; Works seamlessly both within one pocket (`fine-pid == coarse-pid`, e.g. `16x` `TelescopingPlug`) and across
+  ;; nested `InfiniteScale` child pockets (`scale_fine / scale_coarse`), returning `s_fine_to_coarse`!
+  (defn bind-cross-pocket-nested-frame! [world coarse-pid g-coarse coarse-local-center h-coarse
+                                         fine-pid g-fine fine-local-center h-fine]
+    (let [pocks  (TmblasWorld.pockets world)
+          tiny   (Double.pow 10.0 -290.0)
+          hc     (max tiny h-coarse)
+          hf-raw (max tiny h-fine)
+          pock-c (Array.unsafe-nth pocks coarse-pid)
+          pock-f (Array.unsafe-nth pocks fine-pid)
+          s-fc   (if (= coarse-pid fine-pid)
+                   1.0
+                   (max tiny (InfiniteScale.ratio-f64 (TmblasPocket.scale pock-f) (TmblasPocket.scale pock-c))))
+          hf-c   (* hf-raw s-fc)
+          fc-c   (if (= coarse-pid fine-pid)
+                   @fine-local-center
+                   (let [fw (TmblasWorld.pocket-local->world-pos pock-f fine-local-center)]
+                     (TmblasWorld.world-pos->pocket-local pock-c &fw)))]
+      (do
+        (PdeGrid.set-cell-h! g-coarse hc)
+        (ignore (align-pocket-pde-origin! g-coarse coarse-local-center))
+        (PdeGrid.set-cell-h! g-fine hf-c)
+        (ignore (align-pocket-pde-origin! g-fine &fc-c))
+        s-fc)))
+
+  ;; Refine smooth sub-voxel `sdf_q8` cut-cells, `CPDE_SOLID_FOLD_TAG` interior bricks, 256-material LUT,
+  ;; `:solid-channels` mask, and 6-DOF moving-wall kinematics from `g-coarse` onto `g-fine` across pockets!
+  (defn sync-cross-pocket-nested-geometry! [world coarse-pid g-coarse coarse-local-center h-coarse
+                                            fine-pid g-fine fine-local-center h-fine]
+    (do
+      (ignore (bind-cross-pocket-nested-frame!
+                world coarse-pid g-coarse coarse-local-center h-coarse
+                fine-pid g-fine fine-local-center h-fine))
+      (PdeGrid.sync-nested-geometry! g-coarse g-fine)
+      (restore-pocket-pde-frame! g-fine fine-local-center h-fine)))
+
+  ;; Wall-safe trilinear Coarse -> Fine seeding across all open voxels of `g-fine` across pockets!
+  (defn seed-cross-pocket-from-coarse! [world coarse-pid g-coarse coarse-local-center h-coarse
+                                        fine-pid g-fine fine-local-center h-fine]
+    (do
+      (ignore (bind-cross-pocket-nested-frame!
+                world coarse-pid g-coarse coarse-local-center h-coarse
+                fine-pid g-fine fine-local-center h-fine))
+      (let [cnt (PdeGrid.seed-nested-from-coarse! g-coarse g-fine)]
+        (do
+          (restore-pocket-pde-frame! g-fine fine-local-center h-fine)
+          cnt))))
+
+  ;; Begin a 2-way Berger-Colella refluxed macro-step across `(coarse-pid, g-coarse) <-> (fine-pid, g-fine)`!
+  (defn begin-cross-pocket-nested-step! [world seam coarse-pid g-coarse coarse-local-center h-coarse
+                                         fine-pid g-fine fine-local-center h-fine]
+    (do
+      (ignore (bind-cross-pocket-nested-frame!
+                world coarse-pid g-coarse coarse-local-center h-coarse
+                fine-pid g-fine fine-local-center h-fine))
+      (PdeGrid.begin-nested-step! seam g-coarse g-fine)
+      (restore-pocket-pde-frame! g-fine fine-local-center h-fine)
+      @(PdeNestedSeam.active? seam)))
+
+  ;; Mid-macrostep fine halo refresh across `(coarse-pid, g-coarse) <-> (fine-pid, g-fine)`!
+  (defn refresh-cross-pocket-nested-halo! [world seam coarse-pid g-coarse coarse-local-center h-coarse
+                                           fine-pid g-fine fine-local-center h-fine]
+    (when @(PdeNestedSeam.active? seam)
+      (do
+        (ignore (bind-cross-pocket-nested-frame!
+                  world coarse-pid g-coarse coarse-local-center h-coarse
+                  fine-pid g-fine fine-local-center h-fine))
+        (PdeGrid.refresh-nested-halo! seam g-coarse g-fine)
+        (restore-pocket-pde-frame! g-fine fine-local-center h-fine))))
+
+  ;; Complete a 2-way Berger-Colella refluxed macro-step across `(coarse-pid, g-coarse) <-> (fine-pid, g-fine)`,
+  ;; restricting `g-fine`'s interior core onto `g-coarse` and refluxing exact `Delta Phi = Phi_f - Phi_c` onto the coarse ring!
+  (defn end-cross-pocket-nested-step! [world seam coarse-pid g-coarse coarse-local-center h-coarse
+                                       fine-pid g-fine fine-local-center h-fine]
+    (when @(PdeNestedSeam.active? seam)
+      (do
+        (ignore (bind-cross-pocket-nested-frame!
+                  world coarse-pid g-coarse coarse-local-center h-coarse
+                  fine-pid g-fine fine-local-center h-fine))
+        (PdeGrid.end-nested-step! seam g-coarse g-fine)
+        (restore-pocket-pde-frame! g-fine fine-local-center h-fine))))
+
+  ;; Exact composite multi-resolution physical integral (`coarse-pid` volume units) across `Omega_c \ Omega_seam + Omega_seam`!
+  (defn composite-cross-pocket-mass [world coarse-pid g-coarse coarse-local-center h-coarse
+                                     fine-pid g-fine fine-local-center h-fine collar-vox ch]
+    (do
+      (ignore (bind-cross-pocket-nested-frame!
+                world coarse-pid g-coarse coarse-local-center h-coarse
+                fine-pid g-fine fine-local-center h-fine))
+      (let [m (PdeGrid.composite-nested-mass g-coarse g-fine collar-vox ch)]
+        (do
+          (restore-pocket-pde-frame! g-fine fine-local-center h-fine)
+          m))))
+
+  ;; Wall-safe trilinear Coarse -> Fine prolongation supporting arbitrary 3D relative pocket rotation (`rot_fine != rot_coarse`)!
+  ;; (`collar-vox <= 0` seeds all open fine cells; `collar-vox > 0` updates only the outer `collar-vox` boundary collar.)
+  (defn prolongate-rotated-pocket-halo! [world coarse-pid g-coarse coarse-local-center
+                                         fine-pid g-fine fine-local-center collar-vox]
+    (let [pocks  (TmblasWorld.pockets world)
+          pock-c (Array.unsafe-nth pocks coarse-pid)
+          pock-f (Array.unsafe-nth pocks fine-pid)
+          nch    (min @(PdeGrid.n-ch g-coarse) @(PdeGrid.n-ch g-fine))
+          cdim   (PdeGrid.dim g-coarse)
+          fdim   (PdeGrid.dim g-fine)
+          chalf  (* 0.5 (Double.from-int cdim))
+          fhalf  (* 0.5 (Double.from-int fdim))
+          hc     (max (Double.pow 10.0 -290.0) @(PdeGrid.cell-h g-coarse))
+          hf     (max (Double.pow 10.0 -290.0) @(PdeGrid.cell-h g-fine))
+          inv-hc (/ 1.0 hc)
+          cnt    0]
+      (do
+        (for [fz 0 fdim]
+          (for [fy 0 fdim]
+            (for [fx 0 fdim]
+              (let [in-col (or (<= collar-vox 0)
+                               (or (< fx collar-vox) (or (>= fx (- fdim collar-vox))
+                               (or (< fy collar-vox) (or (>= fy (- fdim collar-vox))
+                               (or (< fz collar-vox) (>= fz (- fdim collar-vox))))))))]
+                (when (and in-col (not (PdeCoupling.voxel-solid? g-fine fx fy fz)))
+                  (let [fpt  (Vector3.init (+ @(Vector3.x fine-local-center) (* (- (+ (Double.from-int fx) 0.5) fhalf) hf))
+                                           (+ @(Vector3.y fine-local-center) (* (- (+ (Double.from-int fy) 0.5) fhalf) hf))
+                                           (+ @(Vector3.z fine-local-center) (* (- (+ (Double.from-int fz) 0.5) fhalf) hf)))
+                        wpos (TmblasWorld.pocket-local->world-pos pock-f &fpt)
+                        cpt  (TmblasWorld.world-pos->pocket-local pock-c &wpos)
+                        ux   (- (+ (* (- @(Vector3.x &cpt) @(Vector3.x coarse-local-center)) inv-hc) chalf) 0.5)
+                        uy   (- (+ (* (- @(Vector3.y &cpt) @(Vector3.y coarse-local-center)) inv-hc) chalf) 0.5)
+                        uz   (- (+ (* (- @(Vector3.z &cpt) @(Vector3.z coarse-local-center)) inv-hc) chalf) 0.5)
+                        ix0  (Double.to-int (Double.floor ux))
+                        iy0  (Double.to-int (Double.floor uy))
+                        iz0  (Double.to-int (Double.floor uz))
+                        tx   (- ux (Double.from-int ix0))
+                        ty   (- uy (Double.from-int iy0))
+                        tz   (- uz (Double.from-int iz0))]
+                    (when (and (>= ix0 -1) (and (<= ix0 cdim)
+                          (and (>= iy0 -1) (and (<= iy0 cdim)
+                          (and (>= iz0 -1) (<= iz0 cdim))))))
+                      (do
+                        (for [c 0 nch]
+                          (let [wsum 0.0
+                                vsum 0.0]
+                            (do
+                              (for [dz 0 2]
+                                (let [vz (+ iz0 dz)
+                                      wz (if (= dz 0) (- 1.0 tz) tz)]
+                                  (when (and (>= vz 0) (< vz cdim))
+                                    (for [dy 0 2]
+                                      (let [vy (+ iy0 dy)
+                                            wy (* wz (if (= dy 0) (- 1.0 ty) ty))]
+                                        (when (and (>= vy 0) (< vy cdim))
+                                          (for [dx 0 2]
+                                            (let [vx (+ ix0 dx)
+                                                  w  (* wy (if (= dx 0) (- 1.0 tx) tx))]
+                                              (when (and (> w 0.0)
+                                                         (and (>= vx 0)
+                                                              (and (< vx cdim)
+                                                                   (not (PdeCoupling.voxel-solid? g-coarse vx vy vz)))))
+                                                (do
+                                                  (set! wsum (+ wsum w))
+                                                  (set! vsum (+ vsum (* w (PdeGrid.get-val g-coarse c vx vy vz))))))))))))))
+                              (when (> wsum 0.0000001)
+                                (PdeGrid.set-val! g-fine c fx fy fz (/ vsum wsum))))))
+                        (set! cnt (+ cnt 1))))))))))
+        cnt)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Bidirectional `TmblasWorld` (`M2M` / `M2L` FMM) <-> `PdeGrid` (`PdeMultiscale`) Bridge!
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extract cut-cell-weighted (`beta * h^3`) mass or charge monopoles from `grid` channel `src-ch`
+  ;; directly into `pocket-id`'s `explicit-sources` under `owner-id` (replacing previous `owner-id` moments)
+  ;; so `(TmblasWorld.propagate-fields! world)` bubbles PDE mass/charge across all `InfiniteScale` octaves!
+  (defn- sync-pde-monopoles-to-pocket! [world pocket-id grid grid-local-center src-ch src-eps owner-id as-charge?]
+    (let [blas  (PdeGrid.blas grid)
+          act   (PyramidBlas64.compact-active-bricks blas)
+          na    (Array.length &act)
+          dir   (PyramidBlas64.dir blas)
+          hdr   (PyramidBlas64.headers blas)
+          bd    @(PyramidBlas64.bdim blas)
+          bd2   (* bd bd)
+          nch   @(PdeGrid.n-ch grid)
+          h     @(PdeGrid.cell-h grid)
+          gmin  (align-pocket-pde-origin! grid grid-local-center)
+          ox    @(Vector3.x &gmin) oy @(Vector3.y &gmin) oz @(Vector3.z &gmin)
+          vol   (* (* h h) h)
+          hext  (* 0.5 h)
+          sbuf  (PdeGrid.src-buf grid)
+          spool (PdeGrid.sdf-pool grid)
+          eps   (if (> src-eps 0.0) src-eps 0.0000001)
+          added 0]
+      (do
+        (ignore (TmblasWorld.remove-field-sources-by-owner! world pocket-id owner-id))
+        (for [k 0 na]
+          (let [bi  @(Array.unsafe-nth &act k)
+                sl  @(Array.unsafe-nth dir bi)]
+            (when (and (not (Uint32.= sl (Uint32.from-long 0l))) (not (cblas-fold? sl)))
+              (let [pid (cblas-payload-int sl)
+                    hb  (* pid 8)
+                    slo @(Array.unsafe-nth hdr (+ hb 2))
+                    shi @(Array.unsafe-nth hdr (+ hb 3))
+                    bz  (/ bi bd2)
+                    rem (- bi (* bz bd2))
+                    by  (/ rem bd)
+                    bx  (- rem (* by bd))
+                    cb  (+ (* (* pid nch) 64) (* src-ch 64))
+                    sb  (* pid 64)]
+                (for [lz 0 4]
+                  (for [ly 0 4]
+                    (for [lx 0 4]
+                      (let [bit (PyramidBlas64.local-bit lx ly lz)]
+                        (when (not (cblas-bit? slo shi bit))
+                          (let [rho (cinterop-f2d @(Array.unsafe-nth sbuf (+ cb bit)))]
+                            (when (> (Double.abs rho) eps)
+                              (let [sq   (Byte.to-int @(Array.unsafe-nth spool (+ sb bit)))
+                                    beta (if (= sq 0)
+                                           1.0
+                                           (Double.clamp 0.15 1.0 (+ 0.5 (* (Double.from-int (- sq 128)) 0.015625))))
+                                    q    (* rho (* vol beta))
+                                    wx   (+ ox (* (+ (Double.from-int (+ (* bx 4) lx)) 0.5) h))
+                                    wy   (+ oy (* (+ (Double.from-int (+ (* by 4) ly)) 0.5) h))
+                                    wz   (+ oz (* (+ (Double.from-int (+ (* bz 4) lz)) 0.5) h))
+                                    pos  (Vector3.init wx wy wz)
+                                    mval (if as-charge? 0.0 (max 0.0 q))
+                                    qval (if as-charge? q 0.0)]
+                                (when (or (> mval 0.0) (not (= qval 0.0)))
+                                  (do
+                                    (TmblasWorld.add-field-source! world pocket-id
+                                      &(MlasMoment.point-source &pos hext mval qval 0.0 0.0 owner-id))
+                                    (set! added (+ added 1))))))))))))))))
+        added)))
+
+  (defn sync-pde-charge-sources-to-pocket! [world pocket-id grid grid-local-center charge-ch src-eps owner-id]
+    (sync-pde-monopoles-to-pocket! world pocket-id grid grid-local-center charge-ch src-eps owner-id true))
+
+  (defn sync-pde-mass-sources-to-pocket! [world pocket-id grid grid-local-center rho-ch src-eps owner-id]
+    (sync-pde-monopoles-to-pocket! world pocket-id grid grid-local-center rho-ch src-eps owner-id false))
+
+  ;; Extract 3D Biot-Savart axial current / vorticity dipoles (`mu = J * beta * h^3`, `mass = 0`, `charge = 0`)
+  ;; from `(jx-ch, jy-ch, jz-ch)` into `pocket-id` under `owner-id`!
+  (defn sync-pde-current-sources-to-pocket! [world pocket-id grid grid-local-center jx-ch jy-ch jz-ch src-eps owner-id]
+    (let [blas  (PdeGrid.blas grid)
+          act   (PyramidBlas64.compact-active-bricks blas)
+          na    (Array.length &act)
+          dir   (PyramidBlas64.dir blas)
+          hdr   (PyramidBlas64.headers blas)
+          bd    @(PyramidBlas64.bdim blas)
+          bd2   (* bd bd)
+          nch   @(PdeGrid.n-ch grid)
+          h     @(PdeGrid.cell-h grid)
+          gmin  (align-pocket-pde-origin! grid grid-local-center)
+          ox    @(Vector3.x &gmin) oy @(Vector3.y &gmin) oz @(Vector3.z &gmin)
+          vol   (* (* h h) h)
+          hext  (* 0.5 h)
+          sbuf  (PdeGrid.src-buf grid)
+          spool (PdeGrid.sdf-pool grid)
+          eps2  (let [e (if (> src-eps 0.0) src-eps 0.0000001)] (* e e))
+          zvec  (Vector3.init 0.0 0.0 0.0)
+          added 0]
+      (do
+        (ignore (TmblasWorld.remove-field-sources-by-owner! world pocket-id owner-id))
+        (for [k 0 na]
+          (let [bi  @(Array.unsafe-nth &act k)
+                sl  @(Array.unsafe-nth dir bi)]
+            (when (and (not (Uint32.= sl (Uint32.from-long 0l))) (not (cblas-fold? sl)))
+              (let [pid (cblas-payload-int sl)
+                    hb  (* pid 8)
+                    slo @(Array.unsafe-nth hdr (+ hb 2))
+                    shi @(Array.unsafe-nth hdr (+ hb 3))
+                    bz  (/ bi bd2)
+                    rem (- bi (* bz bd2))
+                    by  (/ rem bd)
+                    bx  (- rem (* by bd))
+                    sb  (* (* pid nch) 64)
+                    spb (* pid 64)]
+                (for [lz 0 4]
+                  (for [ly 0 4]
+                    (for [lx 0 4]
+                      (let [bit (PyramidBlas64.local-bit lx ly lz)]
+                        (when (not (cblas-bit? slo shi bit))
+                          (let [jx (cinterop-f2d @(Array.unsafe-nth sbuf (+ sb (+ (* jx-ch 64) bit))))
+                                jy (cinterop-f2d @(Array.unsafe-nth sbuf (+ sb (+ (* jy-ch 64) bit))))
+                                jz (cinterop-f2d @(Array.unsafe-nth sbuf (+ sb (+ (* jz-ch 64) bit))))
+                                j2 (+ (* jx jx) (+ (* jy jy) (* jz jz)))]
+                            (when (> j2 eps2)
+                              (let [sq   (Byte.to-int @(Array.unsafe-nth spool (+ spb bit)))
+                                    beta (if (= sq 0)
+                                           1.0
+                                           (Double.clamp 0.15 1.0 (+ 0.5 (* (Double.from-int (- sq 128)) 0.015625))))
+                                    dv   (* vol beta)
+                                    wx   (+ ox (* (+ (Double.from-int (+ (* bx 4) lx)) 0.5) h))
+                                    wy   (+ oy (* (+ (Double.from-int (+ (* by 4) ly)) 0.5) h))
+                                    wz   (+ oz (* (+ (Double.from-int (+ (* bz 4) lz)) 0.5) h))
+                                    pos  (Vector3.init wx wy wz)
+                                    mvec (Vector3.init (* jx dv) (* jy dv) (* jz dv))
+                                    base (MlasMoment.point-source &pos hext 0.0 0.0 0.0 0.0 owner-id)
+                                    dip  (MlasMoment.with-dipoles &base &zvec &mvec)]
+                                (do
+                                  (TmblasWorld.add-field-source! world pocket-id &dip)
+                                  (set! added (+ added 1)))))))))))))))
+        added)))
+
+  ;; Add an affine background vector/potential field `(phi0 + f0 + H * pt)` across all active open cells of `grid`!
+  (defn- add-ambient-field-to-pde! [grid dphi fx0 fy0 fz0 use-hess? amb out-phi-ch out-fx-ch out-fy-ch out-fz-ch]
+    (let [blas (PdeGrid.blas grid)
+          act  (PyramidBlas64.compact-active-bricks blas)
+          na   (Array.length &act)
+          dir  (PyramidBlas64.dir blas)
+          hdr  (PyramidBlas64.headers blas)
+          bd   @(PyramidBlas64.bdim blas)
+          bd2  (* bd bd)
+          nch  @(PdeGrid.n-ch grid)
+          h    @(PdeGrid.cell-h grid)
+          orig (PdeGrid.origin grid)
+          ox   @(Vector3.x orig) oy @(Vector3.y orig) oz @(Vector3.z orig)
+          sbuf (PdeGrid.src-buf grid)]
+      (for [k 0 na]
+        (let [bi  @(Array.unsafe-nth &act k)
+              sl  @(Array.unsafe-nth dir bi)]
+          (when (and (not (Uint32.= sl (Uint32.from-long 0l))) (not (cblas-fold? sl)))
+            (let [pid (cblas-payload-int sl)
+                  hb  (* pid 8)
+                  slo @(Array.unsafe-nth hdr (+ hb 2))
+                  shi @(Array.unsafe-nth hdr (+ hb 3))
+                  bz  (/ bi bd2)
+                  rem (- bi (* bz bd2))
+                  by  (/ rem bd)
+                  bx  (- rem (* by bd))
+                  sb  (* (* pid nch) 64)]
+              (for [lz 0 4]
+                (for [ly 0 4]
+                  (for [lx 0 4]
+                    (let [bit (PyramidBlas64.local-bit lx ly lz)]
+                      (when (not (cblas-bit? slo shi bit))
+                        (let [wx (+ ox (* (+ (Double.from-int (+ (* bx 4) lx)) 0.5) h))
+                              wy (+ oy (* (+ (Double.from-int (+ (* by 4) ly)) 0.5) h))
+                              wz (+ oz (* (+ (Double.from-int (+ (* bz 4) lz)) 0.5) h))
+                              gv (if use-hess?
+                                   (let [pt (Vector3.init wx wy wz)
+                                         ga (MlasLocalTaylor.eval-grav-at amb &pt)]
+                                     (Vector3.init (+ fx0 @(Vector3.x &ga))
+                                                   (+ fy0 @(Vector3.y &ga))
+                                                   (+ fz0 @(Vector3.z &ga))))
+                                   (Vector3.init fx0 fy0 fz0))]
+                          (do
+                            (when (>= out-phi-ch 0)
+                              (let [idx (+ sb (+ (* out-phi-ch 64) bit))]
+                                (Array.aset! sbuf idx (+ @(Array.unsafe-nth sbuf idx) (cinterop-d2f dphi)))))
+                            (when (>= out-fx-ch 0)
+                              (let [idx (+ sb (+ (* out-fx-ch 64) bit))]
+                                (Array.aset! sbuf idx (+ @(Array.unsafe-nth sbuf idx) (cinterop-d2f @(Vector3.x &gv))))))
+                            (when (>= out-fy-ch 0)
+                              (let [idx (+ sb (+ (* out-fy-ch 64) bit))]
+                                (Array.aset! sbuf idx (+ @(Array.unsafe-nth sbuf idx) (cinterop-d2f @(Vector3.y &gv))))))
+                            (when (>= out-fz-ch 0)
+                              (let [idx (+ sb (+ (* out-fz-ch 64) bit))]
+                                (Array.aset! sbuf idx (+ @(Array.unsafe-nth sbuf idx) (cinterop-d2f @(Vector3.z &gv)))))))))))))))))))
+
+  ;; Project combined Local-Pocket `MlasTree` Coulomb `1/r` Electrostatics + Top-Down Macro `M2L` `ambient-field.elec`
+  ;; onto active open voxels of `grid` inside `pocket-id` (`0`-byte vacuum bridge across disconnected bricks & pockets!).
+  (defn eval-pocket-electrostatics-on-pde! [world pocket-id grid grid-local-center skip-owner
+                                            out-phi-ch out-ex-ch out-ey-ch out-ez-ch]
+    (let [pock (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
+          amb  (TmblasPocket.ambient-field pock)
+          eamb (MlasLocalTaylor.elec amb)]
+      (do
+        (ignore (align-pocket-pde-origin! grid grid-local-center))
+        (PdeMultiscale.eval-tree-poisson!
+          (TmblasPocket.mlas pock) grid skip-owner
+          out-phi-ch out-ex-ch out-ey-ch out-ez-ch
+          @(TmblasWorld.ke-const world) @(TmblasWorld.bh-theta world))
+        (add-ambient-field-to-pde!
+          grid 0.0 @(Vector3.x eamb) @(Vector3.y eamb) @(Vector3.z eamb)
+          false amb out-phi-ch out-ex-ch out-ey-ch out-ez-ch))))
+
+  ;; Project combined Local-Pocket `MlasTree` Newtonian Gravity (`MlasMoment.mass` only — zero charge cross-talk!)
+  ;; + Top-Down Macro `M2L` Gravity & `3x3` Tidal Hessian (minus co-moving `host-accel` when `freefall?` is true!)
+  ;; onto active open voxels of `grid` inside `pocket-id`!
+  (defn eval-pocket-gravity-on-pde! [world pocket-id grid grid-local-center skip-owner
+                                     out-phi-ch out-gx-ch out-gy-ch out-gz-ch freefall?]
+    (let [pock   (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
+          kids   (TmblasPocket.children pock)
+          skip-b -1
+          amb    (TmblasPocket.ambient-field pock)
+          hacc   (TmblasPocket.host-accel pock)
+          hx     (if freefall? (- 0.0 @(Vector3.x hacc)) 0.0)
+          hy     (if freefall? (- 0.0 @(Vector3.y hacc)) 0.0)
+          hz     (if freefall? (- 0.0 @(Vector3.z hacc)) 0.0)]
+      (do
+        (when (>= skip-owner 0)
+          (for [k 0 (Array.length kids)]
+            (let [cid @(Array.unsafe-nth kids k)
+                  cp  (Array.unsafe-nth (TmblasWorld.pockets world) cid)]
+              (when (and @(TmblasPocket.active cp) (= @(TmblasPocket.host-inst-id cp) skip-owner))
+                (set! skip-b (+ CTMBLAS_CHILD_OWNER_BASE cid))))))
+        (let [gmin (align-pocket-pde-origin! grid grid-local-center)
+              blas (PdeGrid.blas grid)
+              act  (PyramidBlas64.compact-active-bricks blas)
+              na   (Array.length &act)
+              tree (TmblasPocket.mlas pock)
+              nn   @(MlasTree.node-count tree)
+              h    @(PdeGrid.cell-h grid)
+              eps  (max @(TmblasWorld.eps-soft world) (* 0.55 h))]
+          (when (> na 0)
+            (ctmblas-eval-mlas-grav-grid-c
+              (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+              (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+              (cinterop-f32-arr-ptr (PdeGrid.src-buf grid))
+              @(PyramidBlas64.bdim blas) @(PdeGrid.n-ch grid)
+              (cinterop-i32-arr-ptr &act) na
+              (cinterop-f64-arr-ptr (MlasTree.nodes-m24 tree))
+              (cinterop-i32-arr-ptr (MlasTree.nodes-meta4 tree))
+              nn
+              @(Vector3.x &gmin) @(Vector3.y &gmin) @(Vector3.z &gmin)
+              h @(TmblasWorld.bh-theta world) @(TmblasWorld.g-const world) eps
+              skip-owner skip-b out-phi-ch out-gx-ch out-gy-ch out-gz-ch)))
+        (add-ambient-field-to-pde!
+          grid @(MlasLocalTaylor.phi-grav amb) hx hy hz
+          true amb out-phi-ch out-gx-ch out-gy-ch out-gz-ch))))
+
+  ;; Project combined Local-Pocket `MlasTree` Biot-Savart `curl-inv` (including 3D `MlasVortexCloud` Kelvin rings & PDE currents!)
+  ;; + Top-Down Macro `M2L` Magnetic (`use-mag-ambient? = true`) or Induced-Velocity (`false`) field onto `grid`!
+  (defn eval-pocket-biot-savart-on-pde! [world pocket-id grid grid-local-center skip-owner
+                                         out-bx-ch out-by-ch out-bz-ch coupling use-mag-ambient?]
+    (let [pock (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
+          amb  (TmblasPocket.ambient-field pock)
+          bamb (if use-mag-ambient? (MlasLocalTaylor.mag amb) (MlasLocalTaylor.vel-induced amb))]
+      (do
+        (ignore (align-pocket-pde-origin! grid grid-local-center))
+        (PdeMultiscale.eval-tree-curl-inv!
+          (TmblasPocket.mlas pock) grid skip-owner
+          out-bx-ch out-by-ch out-bz-ch
+          coupling @(TmblasWorld.bh-theta world))
+        (add-ambient-field-to-pde!
+          grid 0.0 @(Vector3.x bamb) @(Vector3.y bamb) @(Vector3.z bamb)
+          false amb -1 out-bx-ch out-by-ch out-bz-ch))))
 )

@@ -222,6 +222,24 @@
         (Array.push-back! (TmblasPocket.explicit-sources pock) @moment)
         (sync-pocket-local-sources! pock))))
 
+  ;; Remove all explicit `MlasMoment` sources in `pocket-id` tagged with `owner-id` (returns number removed).
+  (defn remove-field-sources-by-owner! [world pocket-id owner-id]
+    (let [pock    (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)
+          esrc    (TmblasPocket.explicit-sources pock)
+          kept    (the (Array MlasMoment) [])
+          removed 0]
+      (do
+        (for [i 0 (Array.length esrc)]
+          (let [m (Array.unsafe-nth esrc i)]
+            (if (= @(MlasMoment.owner-id m) owner-id)
+              (set! removed (+ removed 1))
+              (Array.push-back! &kept @m))))
+        (when (> removed 0)
+          (do
+            (TmblasPocket.set-explicit-sources! pock kept)
+            (sync-pocket-local-sources! pock)))
+        removed)))
+
   ;; Spawn a live self-propelling 3D Kelvin Vortex Ring inside `pocket-id`'s `MlasVortexCloud`!
   (defn spawn-pocket-vortex-ring! [world pocket-id local-center local-axis radius gamma core-sigma num-segments max-age]
     (let [pock (Array.unsafe-nth (TmblasWorld.pockets world) pocket-id)]

@@ -12,11 +12,24 @@
 (load "Test.carp")
 (use Test)
 (load "WGPU.carp")
+(add-cflag "-O1")
 (load "../carp-tmblas.carp")
+(load "../../carp-pde/pde_wgpu.carp")
 
 (use Double)
 (use Vector3)
 (use Quaternion)
+
+(defpde TmblasSeamDiffPde
+  [:channels [u]
+   :params   [kap]]
+  (dt! u (* kap (laplacian u))))
+
+(defpde TmblasWallVelProbePde
+  [:channels [vxw vyw]
+   :params   []]
+  (next! vxw wall-vx)
+  (next! vyw wall-vy))
 
 (defn near= [a b eps]
   (< (Double.abs (- a b)) eps))
@@ -403,6 +416,204 @@
                   (PyramidBlas64.clear! &par-b &ppool)
                   (set! state (Test.assert-equal &state 0 (RingPool.live-count &ppool)
                                 "TmblasPlugs frees 100% of RingPool slots"))))
+
+              ;; 9. Verify Cross-Pocket 2-Way `PdeNestedSeam` Reflux (`CPU` & Radeon RX 580 `PdeGpuNestedCoupler` + `reduce-resident!`),
+              ;;    Rotated Pocket Halo Prolongation, 6-DOF `TlasEntry` Moving Cut-Cell Wall Kinematics,
+              ;;    and Bidirectional `TmblasWorld (M2M/M2L)` <-> `PdeGrid` FMM Coupling!
+              (let [w2      (TmblasWorld.new 777l 1.0 1.0 0.35)
+                    z0      (InfinitePos.zero)
+                    qi      (Quaternion.identity)
+                    sc-c    (InfiniteScale.from-meters 1.0)
+                    sc-f    (InfiniteScale.from-meters 0.5)
+                    pc      (TmblasWorld.create-pocket! &w2 -1 -1 &z0 &sc-c &qi)
+                    pf      (TmblasWorld.create-pocket! &w2 pc -1 &z0 &sc-f &qi)
+                    zc      (Vector3.init 0.0 0.0 0.0)
+                    gc-cpu  (PdeGrid.new 1 16 128 1.0 1 0.00001 0.0)
+                    gf-cpu  (PdeGrid.new 1 16 128 1.0 1 0.00001 0.0)
+                    gc-gpu  (PdeGrid.new 1 16 128 1.0 1 0.00001 0.0)
+                    gf-gpu  (PdeGrid.new 1 16 128 1.0 1 0.00001 0.0)
+                    seam-c  (PdeNestedSeam.new 2 1 1)
+                    seam-g  (PdeNestedSeam.new 2 1 1)
+                    dpar    [0.65]]
+                (do
+                  ;; Stamp identical off-center Gaussian blob in `pf` (`0.5 m` scale) so mass diffuses across the cross-pocket seam into `pc` (`1.0 m` scale)!
+                  (PdeGrid.wake-box! &gc-cpu 0 15 0 15 0 15)
+                  (PdeGrid.wake-box! &gf-cpu 0 15 0 15 0 15)
+                  (PdeGrid.wake-box! &gc-gpu 0 15 0 15 0 15)
+                  (PdeGrid.wake-box! &gf-gpu 0 15 0 15 0 15)
+                  (TmblasPde.restore-pocket-pde-frame! &gf-cpu &zc 1.0)
+                  (TmblasPde.restore-pocket-pde-frame! &gf-gpu &zc 1.0)
+                  (for [vz 5 12]
+                    (for [vy 5 12]
+                      (for [vx 7 14]
+                        (let [dx (- (+ (Double.from-int vx) 0.5) 10.5)
+                              dy (- (+ (Double.from-int vy) 0.5) 8.5)
+                              dz (- (+ (Double.from-int vz) 0.5) 8.5)
+                              r2 (+ (* dx dx) (+ (* dy dy) (* dz dz)))]
+                          (when (<= r2 10.24)
+                            (let [v (* 12.0 (Double.exp (* -0.22 r2)))]
+                              (do
+                                (PdeGrid.set-val! &gf-cpu 0 vx vy vz v)
+                                (PdeGrid.set-val! &gf-gpu 0 vx vy vz v))))))))
+
+                  (let [m0-cpu (TmblasPde.composite-cross-pocket-mass &w2 pc &gc-cpu &zc 1.0 pf &gf-cpu &zc 1.0 2 0)]
+                    (do
+                      ;; Run 6 refluxed cross-pocket macro-steps on CPU (sub-cycling `pf` 2x per `pc` step in `pc` physical time units!)
+                      (for [st 0 6]
+                        (let [act? (TmblasPde.begin-cross-pocket-nested-step! &w2 &seam-c pc &gc-cpu &zc 1.0 pf &gf-cpu &zc 1.0)]
+                          (do
+                            ;; Bind shared physical `pc` meter gauge so `kap = 0.65 m^2/s` has identical physical units on both grids
+                            (ignore (TmblasPde.bind-cross-pocket-nested-frame! &w2 pc &gc-cpu &zc 1.0 pf &gf-cpu &zc 1.0))
+                            (TmblasSeamDiffPde.step-cpu! &gf-cpu &dpar 0.025 1)
+                            (when act?
+                              (do
+                                (TmblasPde.refresh-cross-pocket-nested-halo! &w2 &seam-c pc &gc-cpu &zc 1.0 pf &gf-cpu &zc 1.0)
+                                (ignore (TmblasPde.bind-cross-pocket-nested-frame! &w2 pc &gc-cpu &zc 1.0 pf &gf-cpu &zc 1.0))))
+                            (TmblasSeamDiffPde.step-cpu! &gf-cpu &dpar 0.025 1)
+                            (TmblasSeamDiffPde.step-cpu! &gc-cpu &dpar 0.050 1)
+                            (TmblasPde.restore-pocket-pde-frame! &gf-cpu &zc 1.0)
+                            (TmblasPde.end-cross-pocket-nested-step! &w2 &seam-c pc &gc-cpu &zc 1.0 pf &gf-cpu &zc 1.0))))
+                      (let [m1-cpu  (TmblasPde.composite-cross-pocket-mass &w2 pc &gc-cpu &zc 1.0 pf &gf-cpu &zc 1.0 2 0)
+                            outflow (PdeGrid.get-val &gc-cpu 0 11 8 8)]
+                        (do
+                          (set! state (Test.assert-true &state
+                            (and (> m0-cpu 10.0)
+                                 (and (< (rel-err m1-cpu m0-cpu) 0.00005)
+                                      (> outflow 0.01)))
+                            "Cross-pocket (1.0m <-> 0.5m) 2-way PdeNestedSeam reflux conserves composite mass (<5e-5) while diffusing across pocket boundary!"))
+
+                          ;; Verify 100% VRAM-resident `PdeGpuNestedCoupler` + `reduce-resident!` across cross-pocket `(pc <-> pf)` on Radeon RX 580!
+                          (match (WGPU.create-context)
+                            (Result.Error e)
+                              (do (println* "WGPU context error: " &e)
+                                  (set! state (Test.assert-true &state false "RX 580 context for cross-pocket PdeGpuNestedCoupler")))
+                            (Result.Success ctx)
+                              (let [wsrc (TmblasSeamDiffPde.wgsl)]
+                                (do
+                                  (ignore (TmblasPde.bind-cross-pocket-nested-frame! &w2 pc &gc-gpu &zc 1.0 pf &gf-gpu &zc 1.0))
+                                  (match (PdeGpuSession.create-rk ctx &wsrc &gc-gpu 2 false 1)
+                                    (Result.Error _)
+                                      (do (WGPU.free-context ctx)
+                                          (set! state (Test.assert-true &state false "Created coarse GPU session")))
+                                    (Result.Success sc-sess)
+                                      (match (PdeGpuSession.create-rk ctx &wsrc &gf-gpu 2 false 1)
+                                        (Result.Error _)
+                                          (do (PdeGpuSession.destroy! &sc-sess)
+                                              (WGPU.free-context ctx)
+                                              (set! state (Test.assert-true &state false "Created fine GPU session")))
+                                        (Result.Success sf-sess)
+                                          (match (PdeGpuNestedCoupler.create ctx &sc-sess &sf-sess)
+                                            (Result.Error _)
+                                              (do (PdeGpuSession.destroy! &sf-sess)
+                                                  (PdeGpuSession.destroy! &sc-sess)
+                                                  (WGPU.free-context ctx)
+                                                  (set! state (Test.assert-true &state false "Created PdeGpuNestedCoupler")))
+                                            (Result.Success cpl)
+                                              (do
+                                                (PdeGpuSession.upload-fields! ctx &sc-sess &gc-gpu)
+                                                (PdeGpuSession.upload-fields! ctx &sf-sess &gf-gpu)
+                                                (let [m0-gpu (PdeGpuNestedCoupler.composite-mass-resident! ctx &cpl &sc-sess &gc-gpu &sf-sess &gf-gpu 2 0)]
+                                                  (do
+                                                    (for [st 0 6]
+                                                      (do
+                                                        (PdeGpuNestedCoupler.begin-step-resident! ctx &cpl &seam-g &sc-sess &gc-gpu &sf-sess &gf-gpu)
+                                                        (ignore (PdeGpuSession.step-resident-burst! ctx &sf-sess &gf-gpu &dpar 0.025 1))
+                                                        (PdeGpuNestedCoupler.refresh-halo-resident! ctx &cpl &seam-g &sc-sess &gc-gpu &sf-sess &gf-gpu)
+                                                        (ignore (PdeGpuSession.step-resident-burst! ctx &sf-sess &gf-gpu &dpar 0.025 1))
+                                                        (ignore (PdeGpuSession.step-resident-burst! ctx &sc-sess &gc-gpu &dpar 0.050 1))
+                                                        (PdeGpuNestedCoupler.end-step-resident! ctx &cpl &seam-g &sc-sess &gc-gpu &sf-sess &gf-gpu)))
+                                                    (let [m1-gpu  (PdeGpuNestedCoupler.composite-mass-resident! ctx &cpl &sc-sess &gc-gpu &sf-sess &gf-gpu 2 0)
+                                                          red-f   (PdeGpuSession.reduce-resident! ctx &sf-sess &gf-gpu 0)
+                                                          fmax-g  @(Array.unsafe-nth &red-f 4)
+                                                          red-fc  (PdeGrid.reduce-channel &gf-cpu 0)
+                                                          fmax-c  @(Array.unsafe-nth &red-fc 4)]
+                                                      (set! state (Test.assert-true &state
+                                                        (and (< (rel-err m1-gpu m0-gpu) 0.00008)
+                                                             (and (< (rel-err m1-gpu m1-cpu) 0.0005)
+                                                                  (< (rel-err fmax-g fmax-c) 0.002)))
+                                                        "RX 580 VRAM PdeGpuNestedCoupler + 24-byte reduce-resident! conserve cross-pocket mass (<8e-5) & match CPU (<5e-4) with 0 field downloads!")))))
+                                                (PdeGpuNestedCoupler.destroy! &cpl)
+                                                (PdeGpuSession.destroy! &sf-sess)
+                                                (PdeGpuSession.destroy! &sc-sess)
+                                                (WGPU.free-context ctx))))))))))))
+
+                  ;; Verify Rotated Child-Pocket Halo Prolongation (`+90 deg` Z child pocket samples parent gradient `+X -> -Y`!)
+                  (let [q90z  (Quaternion.from-axis-angle (Vector3.init 0.0 0.0 1.0) (* 0.5 Double.pi))
+                        pr    (TmblasWorld.create-pocket! &w2 pc -1 &z0 &sc-f &q90z)
+                        g-par (PdeGrid.new 1 16 64 1.0 1 0.0001 0.0)
+                        g-rot (PdeGrid.new 1 16 64 1.0 1 0.0001 0.0)]
+                    (do
+                      (for [vz 4 12]
+                        (for [vy 4 12]
+                          (for [vx 4 12]
+                            (let [xc (* (- (+ (Double.from-int vx) 0.5) 8.0) 1.0)]
+                              (PdeGrid.set-val! &g-par 0 vx vy vz (+ 20.0 (* 2.0 xc)))))))
+                      (ignore (TmblasPde.prolongate-rotated-pocket-halo! &w2 pc &g-par &zc pr &g-rot &zc 0))
+                      ;; In `+90 deg` Z child `pr` (`scale = 0.5`), local `(0, -2.5, 0)` (`fx=8, fy=5, fz=8`, `fy+0.5-8 = -2.5` -> `-1.25 m` local Y)
+                      ;; maps to world `+1.25 m` X -> parent `20.0 + 2.0 * 1.25 = 22.5`!
+                      (let [v-sampled (PdeGrid.get-val &g-rot 0 8 5 8)]
+                        (set! state (Test.assert-true &state (near= v-sampled 22.5 0.05)
+                          "TmblasPde.prolongate-rotated-pocket-halo! maps parent +X field onto +90-deg Z rotated child pocket (-Y) accurately!")))
+                      (PdeGrid.clear! &g-par)
+                      (PdeGrid.clear! &g-rot)))
+
+                  ;; Verify 6-DOF Moving `TlasEntry` Cut-Cell Wall Kinematics (`set-pocket-inst-wall-motion!`)
+                  ;; AND Bidirectional `TmblasWorld (M2M/M2L)` <-> `PdeGrid` Charge/Gravity FMM Coupling!
+                  (let [b-wall (PyramidBlas64.new &rpool 16 1)
+                        _      (PyramidBlas64.set-folded-brick! &b-wall &rpool 2 2 2 (Uint32.from-long 5l))
+                        iwall  (TmblasWorld.add-pyramid-instance!
+                                 &w2 pc &(Vector3.init 0.0 0.0 0.0) &qi 1.0 0 &b-wall
+                                 0.0 0.0 0.0 true TLAS_LAYER_MATTER 707)
+                        gw     (PdeGrid.new 2 16 64 1.0 1 0.0001 0.0)
+                        epar   (the (Array Double) [])]
+                    (do
+                      ;; Solid box `[8..11]^3` (`mat = 5`) inside `gw`; open cell `(7, 9, 9)` touches `-X` wall face at `x = -0.5, y = +1.5`!
+                      ;; With `lin = (3.0, 0, 0)`, `ang = (0, 0, 2.0)` around pivot `(0,0,0)`:
+                      ;;   at face `(-0.0, +1.5, +1.5)` / cell `(-0.5, +1.5, +1.5)`, `vx = 3.0 - omega_z * ry = 3.0 - 2.0 * 1.5 = 0.0`, `vy = omega_z * rx = 2.0 * (-0.0) = 0.0`!
+                      ;; At open cell `(9, 7, 9)` (`rx = +1.5, ry_face = 0.0`), `vx = 3.0`, `vy = 2.0 * 1.5 = +3.0`!
+                      (ignore (TmblasPde.sync-pyramid-inst-to-pde! &gw &zc &b-wall &rpool &zc &qi 1.0))
+                      (let [ok-wm (TmblasPde.set-pocket-inst-wall-motion!
+                                    &w2 pc iwall 5 &(Vector3.init 3.0 0.0 0.0) &(Vector3.init 0.0 0.0 2.0) &gw &zc)]
+                        (do
+                          (TmblasWallVelProbePde.step-cpu! &gw &epar 0.01 1)
+                          (let [wvx (PdeGrid.get-val &gw 0 9 7 9)
+                                wvy (PdeGrid.get-val &gw 1 9 7 9)]
+                            (set! state (Test.assert-true &state
+                              (and ok-wm (and (near= wvx 3.0 0.05) (near= wvy 3.0 0.25)))
+                              "TmblasPde.set-pocket-inst-wall-motion! imparts 6-DOF TlasEntry rigid-body (v + omega x r) onto cut-cell PDE walls!")))))
+
+                      ;; Bidirectional `PdeGrid -> TmblasWorld M2M` & `TmblasWorld M2L -> PdeGrid`:
+                      (let [gfmm (PdeGrid.new 5 16 64 1.0 1 0.0001 0.0)]
+                        (do
+                          ;; Put `+40.0` charge density into 2 cells of `pf` (`h = 1.0` -> `+80.0` gauge-invariant Coulombs bubbled up M2M to `pc`, `0.0` mass!)
+                          (PdeGrid.set-val! &gfmm 0 8 8 8 40.0)
+                          (PdeGrid.set-val! &gfmm 0 9 8 8 40.0)
+                          (ignore (TmblasPde.sync-pde-charge-sources-to-pocket! &w2 pf &gfmm &zc 0 0.001 991))
+                          ;; Call a second time with same `owner-id = 991` to prove idempotent replacement (`0` duplicate accumulation!)
+                          (let [n-chg (TmblasPde.sync-pde-charge-sources-to-pocket! &w2 pf &gfmm &zc 0 0.001 991)]
+                            (do
+                              ;; Add a macro gravitational mass `M = 10000.0` in `pc` at `(+100.0, 0, 0)` (`g_x = +G*M/r^2 = +1.0` in `pc` `1m` gauge, `= +0.25` in `pf` `0.5m` gauge!)
+                              (TmblasWorld.add-field-source! &w2 pc
+                                &(MlasMoment.point-source &(Vector3.init 100.0 0.0 0.0) 0.5 10000.0 0.0 0.0 0.0 501))
+                              (TmblasWorld.propagate-fields! &w2)
+                              (TmblasPde.eval-pocket-gravity-on-pde! &w2 pf &gfmm &zc -1 1 2 3 4 false)
+                              (let [q-root-c (MlasMoment.charge (TmblasPocket.root-moment (Array.unsafe-nth (TmblasWorld.pockets &w2) pc)))
+                                    m-root-f (MlasMoment.mass   (TmblasPocket.root-moment (Array.unsafe-nth (TmblasWorld.pockets &w2) pf)))
+                                    gx-cell  (PdeGrid.get-val &gfmm 2 8 8 8)]
+                                (set! state (Test.assert-true &state
+                                  (and (= n-chg 2)
+                                       (and (near= m-root-f 0.0 0.000001)
+                                            (and (near= q-root-c 80.0 0.001)
+                                                 (near= gx-cell 0.25 0.01))))
+                                  "TmblasPde bidirectional FMM syncs pure PDE charge up M2M (idempotent owner-id, 0 spurious mass!) & projects M2L gravity+tidal onto micro PdeGrid!")))))
+                          (PdeGrid.clear! &gfmm)))
+                      (PdeGrid.clear! &gw)
+                      (PyramidBlas64.clear! &b-wall &rpool)))
+
+                  (PdeGrid.clear! &gc-cpu)
+                  (PdeGrid.clear! &gf-cpu)
+                  (PdeGrid.clear! &gc-gpu)
+                  (PdeGrid.clear! &gf-gpu)))
 
               (set! state (Test.assert-equal &state 0 (RingPool.live-count &rpool)
                             "All RingPool bricks freed cleanly after TMBLAS test"))))))

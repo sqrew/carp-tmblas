@@ -10,6 +10,8 @@ Unified Infinite-Scale `TLAS + MLAS + BLAS + PDE` Multiscale Acceleration Hierar
   - **Infinite-Zoom `CWBVH8` GPU Culling & Multiscale Raycasting (`pack-camera-cwbvh8-gpu!`, `raycast-pyramids`)**.
 - **`tmblas_pde.carp` (`TmblasPde`)**:
   - Cross-scale `InfinitePos` gridless Walk-on-Spheres PDE queries (`solve-world-wos`, `solve-world-hybrid-wos`) and zero-overshoot `BaseSDF ⊕ SparseDeltaBlas` sphere-tracing (`raycast-pocket-hybrid-sdf`).
+  - Cross-pocket & `16x` `TelescopingPlug` 2-way Berger–Colella `PdeNestedSeam` coupling (`bind-cross-pocket-nested-frame!`, `sync-cross-pocket-nested-geometry!`, `seed-cross-pocket-from-coarse!`, `begin/refresh/end-cross-pocket-nested-step!`, `composite-cross-pocket-mass`, `prolongate-rotated-pocket-halo!`, `plug-pde-center-in-pocket`).
+  - 6-DOF moving `TlasEntry` cut-cell wall kinematics (`set-pocket-inst-wall-motion!`, `rupture-pocket-pde-thin-walls!`) and bidirectional `TmblasWorld` (`M2M` / `M2L` FMM) ↔ `PdeGrid` (`PdeMultiscale`) coupling (`sync-pde-charge/mass/current-sources-to-pocket!`, `eval-pocket-electrostatics/gravity/biot-savart-on-pde!`).
 - **`tmblas_wgsl.carp` (`TmblasWGSL`)**:
   Unified Dawn/Tint/Naga-strict WGSL composers for Shepard morphing scale bands, `CWBVH8` + `HashDag64` cone-LOD, stackless Barnes–Hut + `O(1)` 3D Taylor grids, and GPU Walk-on-Spheres.
 
