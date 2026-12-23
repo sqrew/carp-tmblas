@@ -14,6 +14,7 @@
 (load "WGPU.carp")
 (add-cflag "-O1")
 (load "../carp-tmblas.carp")
+(load "../tmblas_wgpu.carp")
 (load "../../carp-pde/pde_wgpu.carp")
 
 (use Double)
@@ -617,6 +618,50 @@
 
               (set! state (Test.assert-equal &state 0 (RingPool.live-count &rpool)
                             "All RingPool bricks freed cleanly after TMBLAS test"))))))
+
+      ;; 6. `TmblasWGPU.create-scene` + `TmblasWGSL.standard-scene-structs-and-sdf-wgsl` on Live RX 580!
+      (match (WGPU.create-context)
+        (Result.Error _e) ()
+        (Result.Success ctx4)
+          (let [sc-gpu (TmblasWGPU.create-scene ctx4 16 4 64 16 64 64 16 16 256 1024 256 224)
+                wgsl   (String.concat &[
+                         (BlasWGSL.common-bitmask-wgsl)
+                         (BlasWGSL.voxel-matter-codec-wgsl)
+                         (TlasWGSL.instance-transforms-wgsl)
+                         (MlasWGSL.barnes-hut-wgsl "mlas_data.nodes")
+                         (MlasWGSL.taylor-grid-wgsl "mlas_data.tgrid")
+                         (TmblasWGSL.hashdag-tag-wgsl)
+                         (TmblasWGSL.cwbvh8-and-hashdag-wgsl
+                           "cwbvh_data.nodes" "cwbvh_data.prims"
+                           "dag_data.nodes"   "dag_data.children")
+                         (TmblasWGSL.standard-scene-structs-and-sdf-wgsl
+                           16 64 64 16 16 256 1024 "blas_topos" "pool_hdrs" "pool_cells")
+                         @"@group(0) @binding(1) var<storage, read> tlas_insts: array<TlasInstanceGPU>;
+@group(0) @binding(2) var<storage, read> mlas_data:  MlasBufGPU;
+@group(0) @binding(3) var<storage, read> blas_topos: array<BlasTopoGPU>;
+@group(0) @binding(4) var<storage, read> pool_hdrs:  array<BrickHeaderGPU>;
+@group(0) @binding(5) var<storage, read> pool_cells: array<u32>;
+@group(0) @binding(6) var<storage, read> cwbvh_data: CwbvhBufGPU;
+@group(0) @binding(7) var<storage, read> dag_data:   HashDagBufGPU;
+@compute @workgroup_size(1, 1, 1)
+fn cs_main() {
+    let _d = cblas_sample_trilinear_sdf(0u, vec3<f32>(2.5, 2.5, 2.5));
+}\n"])]
+            (do
+              (set! state (Test.assert-true &state (not (null? sc-gpu))
+                            "TmblasWGPU.create-scene allocates 8-binding multiscale VRAM suite cleanly"))
+              (match (WGPU.create-pipeline ctx4 &wgsl "cs_main")
+                (Result.Error se)
+                  (do
+                    (IO.println &(String.concat &[@"TmblasWGSL error: " se]))
+                    (set! state (Test.assert-true &state false "TmblasWGSL.standard-scene-structs-and-sdf-wgsl compiles on RX 580")))
+                (Result.Success pipe)
+                  (do
+                    (set! state (Test.assert-true &state true
+                                  "TmblasWGSL.standard-scene-structs-and-sdf-wgsl compiles full 7-buffer multiscale WGSL on RX 580!"))
+                    (WGPU.free-pipeline pipe)))
+              (TmblasWGPU.free-scene sc-gpu)
+              (WGPU.free-context ctx4))))
 
       (Test.print-test-results &state)
       (if (> @(Test.State.failed &state) 0) 1 0))))

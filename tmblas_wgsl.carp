@@ -83,4 +83,30 @@ fn ctmblas_hashdag_root(bid: u32) -> u32 {
       (SdfWosWGSL.delta-overlay-wgsl delta-dir-var delta-hdr-var delta-pool-var)
       (SdfWosWGSL.solver-wgsl sdf-fn-name bc-fn-name src-fn-name)
     ]))
+
+  ;; Canonical 7-Storage-Buffer Multiscale Scene Structs (`BlasTopoGPU`, `BrickHeaderGPU`, `MlasBufGPU`,
+  ;; `CwbvhBufGPU`, `HashDagBufGPU`) + `RingPool` Dual-Cell Trilinear SDF & Normal Samplers!
+  (defn standard-scene-structs-and-sdf-wgsl [bdim max-mlas taylor-cells max-cwbvh-nodes max-cwbvh-prims
+                                             max-dag-nodes max-dag-children
+                                             topos-var hdrs-var cells-var]
+    (String.concat &[
+      (BlasWGSL.ringpool-structs-wgsl bdim)
+      @"
+struct MlasBufGPU {
+    nodes: array<MlasNodeGPU, " (Int.str max-mlas) @">,
+    tgrid: array<MlasLocalTaylorGPU, " (Int.str taylor-cells) @">,
+}
+
+struct CwbvhBufGPU {
+    nodes: array<Cwbvh8NodeGPU, " (Int.str max-cwbvh-nodes) @">,
+    prims: array<u32, " (Int.str max-cwbvh-prims) @">,
+}
+
+struct HashDagBufGPU {
+    nodes:    array<vec4<u32>, " (Int.str max-dag-nodes) @">,
+    children: array<u32, " (Int.str max-dag-children) @">,
+}
+"
+      (BlasWGSL.ringpool-sdf-samplers-wgsl bdim topos-var hdrs-var cells-var)
+    ]))
 )

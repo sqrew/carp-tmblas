@@ -1,0 +1,89 @@
+;; =============================================================================
+;; carp-tmblas / tmblas_wgpu.carp
+;; Opt-In Live WebGPU 7-Storage-Buffer Multiscale `TmblasGpuScene` Manager
+;; =============================================================================
+
+(load-once "carp-tmblas.carp")
+(load-once "../carp-blas/blas_wgpu.carp")
+(relative-include "tmblas_wgpu.h")
+
+(register-type TmblasGpuScene)
+
+(deftemplate ctmblas-gpu-scene-new-c
+  (Fn [(Ptr WGPUContext) Int Int Int Int Int Int Int Int Int Int Int Int] (Ptr TmblasGpuScene))
+  "TmblasGpuScene* $NAME(WGPUContext* ctx, int bdim, int mblas, int pcap, int minst, int mmlas, int tcells, int mbvh, int mprims, int mdagn, int mdagc, int ualloc, int ubind)"
+  "$DECL {
+      TmblasGpuScene* s = (TmblasGpuScene*)calloc(1, sizeof(TmblasGpuScene));
+      if (!s) return NULL;
+      TmblasGpuConfig cfg = {
+          .bdim = (uint32_t)bdim, .max_blas = (uint32_t)mblas, .pool_cap = (uint32_t)pcap,
+          .max_insts = (uint32_t)minst, .max_mlas_nodes = (uint32_t)mmlas, .taylor_cells = (uint32_t)tcells,
+          .max_cwbvh_nodes = (uint32_t)mbvh, .max_cwbvh_prims = (uint32_t)mprims,
+          .max_dag_nodes = (uint32_t)mdagn, .max_dag_childs = (uint32_t)mdagc,
+          .uni_alloc_bytes = (uint64_t)ualloc, .uni_bind_bytes = (uint64_t)ubind,
+      };
+      if (!tmblas_gpu_scene_init(s, ctx, &cfg)) {
+          tmblas_gpu_scene_release(s);
+          free(s);
+          return NULL;
+      }
+      return s;
+  }")
+
+(deftemplate ctmblas-gpu-scene-free-c (Fn [(Ptr TmblasGpuScene)] ())
+  "void $NAME(TmblasGpuScene* s)"
+  "$DECL { if (s) { tmblas_gpu_scene_release(s); free(s); } }")
+
+(deftemplate ctmblas-gpu-buf-of (Fn [(Ptr TmblasGpuScene) Int] WGPUBuffer)
+  "WGPUBuffer $NAME(TmblasGpuScene* s, int idx)"
+  "$DECL {
+      if (!s) return NULL;
+      switch (idx) {
+          case 0: return s->uni_buf;
+          case 1: return s->tlas_buf;
+          case 2: return s->mlas_buf;
+          case 3: return s->blas_topo_buf;
+          case 4: return s->pool_hdr_buf;
+          case 5: return s->pool_cell_buf;
+          case 6: return s->cwbvh_buf;
+          case 7: return s->dag_buf;
+          default: return NULL;
+      }
+  }")
+
+(register tmblas-gpu-upload-frame-tables-c
+  (Fn [(Ptr TmblasGpuScene)
+       (Ptr Float) Int
+       (Ptr Float) Int
+       (Ptr Float) Double
+       (Ptr Uint32) Int
+       (Ptr Uint32) Int] ())
+  "tmblas_gpu_upload_frame_tables")
+
+(defmodule TmblasWGPU
+  (defn create-scene [ctx bdim max-blas pool-cap max-insts max-mlas taylor-cells
+                      max-bvh max-prims max-dag-nodes max-dag-childs uni-alloc uni-bind]
+    (ctmblas-gpu-scene-new-c
+      ctx bdim max-blas pool-cap max-insts max-mlas taylor-cells
+      max-bvh max-prims max-dag-nodes max-dag-childs uni-alloc uni-bind))
+
+  (defn free-scene [scene]
+    (ctmblas-gpu-scene-free-c scene))
+
+  (defn buffer [scene binding-idx]
+    (ctmblas-gpu-buf-of scene binding-idx))
+
+  (defn binding-buffers [scene]
+    [(buffer scene 0) (buffer scene 1) (buffer scene 2) (buffer scene 3)
+     (buffer scene 4) (buffer scene 5) (buffer scene 6) (buffer scene 7)])
+
+  (defn upload-frame-tables! [scene tlas-floats num-insts mlas-floats num-mlas
+                              taylor-floats tgrid-half-span bvh-words num-bvh-nodes bvh-prims num-bvh-prims]
+    (tmblas-gpu-upload-frame-tables-c
+      scene
+      (cinterop-f32-arr-ptr tlas-floats) num-insts
+      (cinterop-f32-arr-ptr mlas-floats) num-mlas
+      (cinterop-f32-arr-ptr taylor-floats) tgrid-half-span
+      (cinterop-u32-arr-ptr bvh-words) num-bvh-nodes
+      (cinterop-u32-arr-ptr bvh-prims) num-bvh-prims))
+)
